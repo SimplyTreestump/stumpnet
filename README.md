@@ -26,7 +26,7 @@ The demo turns the loop on, sends two requests with the orchestrator hop script,
 | --- | --- |
 | [docs/GUIDE.md](docs/GUIDE.md) | The full setup and operations guide (Steps 1 to 11). Start here for a real setup. |
 | [docs/signing.md](docs/signing.md) | Optional signed replies: how they work, key creation and permissions, turning them on and off. |
-| [docs/troubleshooting.md](docs/troubleshooting.md) | Symptoms, causes and fixes. |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | Symptoms, causes and fixes for setup, the scripts and signed replies. |
 | [demo/run_demo.sh](demo/run_demo.sh) | One-command local demo. |
 | [scripts/loop_state.py](scripts/loop_state.py) | Fail-closed validator for the root `LOOP_ON` toggle; writes the advisory `outbox/LOOP_STATUS.json` mirror. |
 | [scripts/worker_inbox_check.sh](scripts/worker_inbox_check.sh) | Worker-side shell watcher. Sleeps without using LLM tokens and exits when a new valid request or `STOP` appears. |
@@ -139,7 +139,7 @@ On Linux with `python3`, `jq`, `openssl` and GNU coreutils, `bash tests/run_all.
 
 ## Known limits
 
-- **Request size:** the watcher reads request files of 16384 bytes or less. The hop scripts check both the body (16 KB) and the finished file, and refuse a request whose file would be larger (`ABORT: REQUEST_FILE_TOO_LARGE`). An orchestrator that writes requests without these scripts has to keep the whole file within 16384 bytes too.
+- **Request size:** the watcher reads request files of 16384 bytes (16 KiB) or less. The hop scripts check both the body (16 KB, that is 16384 bytes) and the finished file, and refuse a request whose file would be larger (`ABORT: REQUEST_FILE_TOO_LARGE`). An orchestrator that writes requests without these scripts has to keep the whole file within 16384 bytes too.
 - **Linux only:** the scripts use GNU `find -printf`, `date -d` and `stat -c`. Run them inside Linux containers as the guide describes.
 - **Cloud hop script:** `orch_hop_gdrive.sh` calls `gdrive readonly ls|download` and `gdrive mutate upload|rename` with `--json` output. These are the orchestrator's own Google Drive tooling (Antigravity's, in the setup this was written for), not a standalone Drive CLI. With another orchestrator, swap in the equivalent calls from its Google Drive connector. Its tests use a local stand-in, so they check the script's logic, not real Drive behavior.
 - **Synced folders can be forged.** With cloud sync on, whoever can write the synced `outbox/` can fake replies or `LOOP_STATUS.json`, which only the orchestrator reads. [Signed replies](docs/signing.md) close this for replies read through the hop scripts. `LOOP_STATUS.json` stays advisory either way: the worker enforces the root `LOOP_ON`, and `audit.jsonl` is the record of what really happened. Keep the synced folders unshared.
@@ -147,7 +147,7 @@ On Linux with `python3`, `jq`, `openssl` and GNU coreutils, `bash tests/run_all.
 
 ## Changes from the original guide
 
-The guide no longer repeats the scripts and templates. It links to the files in `scripts/` and `templates/`, so there is one copy of each. Its other edits: the project name added to its title and rules file, em dashes replaced, diagram labels fixed so they render, the request file size limit added to Steps 4c, 7, 8b and 10e, the Drive script described as the orchestrator's own tooling, `openssl` mentioned in Step 2, the worker script added to Step 6, and Step 10g added for signed replies.
+The guide no longer repeats the scripts, templates or troubleshooting table. It links to the files in `scripts/` and `templates/` and to [docs/troubleshooting.md](docs/troubleshooting.md), so there is one copy of each. Its other edits: the project name added to its title and rules file, em dashes replaced, diagram labels fixed so they render, the request file size limit added to Steps 4c, 7, 8b and 10e, the Drive script described as the orchestrator's own tooling, `openssl` mentioned in Step 2, the worker script added to Step 6, and Step 10g added for signed replies.
 
 Compared with the code in the original guide, the scripts change in these ways:
 

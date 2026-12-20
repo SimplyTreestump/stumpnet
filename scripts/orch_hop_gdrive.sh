@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # stumpnet: orchestrator hop for a cloud orchestrator (Step 10e, Option B).
+# Usage, settings and exit codes: docs/GUIDE.md Step 10e. Signed replies: docs/signing.md.
 # Cloud orchestrator hop (Step 9 and 10e). The `gdrive readonly ...` and `gdrive mutate ...`
 # commands are the orchestrator's own Google Drive tooling (Antigravity's, in the setup this
 # was written for). With another orchestrator, swap in its Google Drive connector's equivalents.

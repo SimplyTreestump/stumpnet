@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # stumpnet: reference worker-side request reader and reply writer.
+# Setup: docs/GUIDE.md Step 6. Message contract: Step 7. Signed replies: docs/signing.md.
 """Read and validate one mailbox request, then write its reply, so the worker
 agent only has to decide the status and write the reply text.
 

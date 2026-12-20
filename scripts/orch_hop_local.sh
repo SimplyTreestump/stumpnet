@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # stumpnet: orchestrator hop for the local container (Step 10e, Option A).
+# Usage, settings and exit codes: docs/GUIDE.md Step 10e. Signed replies: docs/signing.md.
 set -euo pipefail
 
 # Container paths from Step 3. Override with MAILBOX_INBOX / MAILBOX_OUTBOX for testing.

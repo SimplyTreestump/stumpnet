@@ -5,6 +5,7 @@
 # the reference worker script answers (a stand-in for the worker agent).
 # Needs Linux, python3 and jq (and openssl with --signed). Takes about 10 seconds.
 # Usage: bash demo/run_demo.sh [--signed] [--keep]
+# See README.md ("Quick start"); for a real setup, docs/GUIDE.md.
 set -euo pipefail
 
 SCRIPTS="$(cd "$(dirname "$0")/.." && pwd)/scripts"

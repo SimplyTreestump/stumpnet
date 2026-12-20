@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # stumpnet: worker-side inbox watcher.
 # Blocks until inbox/ has a new valid request (or STOP), prints it, and exits.
-# Polls every 15s while root LOOP_ON is valid, else every 60s.
+# Polls every 15s while root LOOP_ON is valid, else every 60s (WATCH_ON_S, WATCH_OFF_S).
+# Setup: docs/GUIDE.md Step 6. Next step for the worker: scripts/worker_respond.py.
 set -uo pipefail
 
 # Mailbox root: $MAILBOX_ROOT if set, otherwise the directory this script lives in.

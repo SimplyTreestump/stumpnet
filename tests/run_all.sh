@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # stumpnet tests: run every test script and fail if any fails.
-# Needs Linux, python3, jq and openssl. Takes about 2 minutes.
+# Needs Linux, python3, jq and openssl. Takes about a minute.
 # Usage: bash tests/run_all.sh
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"

@@ -1,8 +1,8 @@
 # stumpnet Troubleshooting
 
-Copied from the Troubleshooting Quick Reference in [GUIDE.md](GUIDE.md), followed by notes on the reference scripts in this repository.
+Symptoms, causes and fixes for the setup in [GUIDE.md](GUIDE.md), then for the scripts in [`scripts/`](../scripts) and [signed replies](signing.md). For script settings and known limits, see the [README](../README.md#known-limits). To report a security problem, see [SECURITY.md](../SECURITY.md).
 
-## Quick reference
+## Setup and operation
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
@@ -27,4 +27,5 @@ Copied from the Troubleshooting Quick Reference in [GUIDE.md](GUIDE.md), followe
 | A hop script stops with `ABORT: REPLY_KEY_...` or `ABORT: OPENSSL_MISSING` | The orchestrator's key file is a symlink, readable by group or others, or malformed, or `openssl` is not installed. | Recreate the key file as described in [signing.md](signing.md) (mode 600), and add `openssl` to the orchestrator image. |
 | `worker_respond.py reply` exits with a `REPLY_KEY` message and writes nothing | The worker's key file is a symlink, not a regular file, readable by group or others, or not 64 hex characters. | Fix it with `chmod 600 REPLY_KEY` or create it again. The worker refuses to send unsigned replies while a broken key is present. |
 | `worker_inbox_check.sh` prints `OFF error` as the loop state | `loop_state.py` could not run or crashed, for example because `outbox/` is missing or not writable for the mirror. | Confirm `python3` is on `PATH` in the worker container and that `<WORKER_MAILBOX_ROOT>/outbox` exists and is writable by the worker. |
+| `demo/run_demo.sh` or a test stops with `Missing jq` or `command not found` | The demo and tests need Linux (or WSL) with `python3`, `jq` and GNU coreutils, plus `openssl` for signing. | Install the missing tool and run again. |
 | `find: unknown predicate -printf` or `date: illegal option -- d` | The scripts use GNU `find`, `date` and `stat` (Linux containers). | Run them inside Linux containers as the guide describes, not directly on macOS. |

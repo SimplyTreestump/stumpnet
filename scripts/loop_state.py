@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # stumpnet: worker-side LOOP_ON validator and LOOP_STATUS.json mirror.
+# Setup: docs/GUIDE.md Step 6 (toggle: Step 10). Settings: README.md, "Script settings".
 """Validate root LOOP_ON (not mounted, not synced) and mirror to outbox/LOOP_STATUS.json.
 Prints 'ON <loop_id> <max_hops> <expires_at>' or 'OFF <reason>'. Fail-closed."""
 import datetime as dt

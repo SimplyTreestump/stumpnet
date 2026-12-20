@@ -39,6 +39,6 @@ Out of scope:
 
 ## Security model in brief
 
-The guardrails this project relies on are listed in the [README](README.md#guardrails) and explained in [docs/GUIDE.md](docs/GUIDE.md). In short: the orchestrator can write only to `inbox/` and read only `outbox/`; the loop toggle, audit log and scripts live at a mailbox root the orchestrator and cloud sync cannot reach; and anything malformed, missing or expired means the loop is off.
+The guardrails this project relies on are listed in the [README](README.md#guardrails) and explained in [docs/GUIDE.md](docs/GUIDE.md). Optional [signed replies](docs/signing.md) add a check that replies came from the worker. [Known limits](README.md#known-limits) lists what the design does not cover. In short: the orchestrator can write only to `inbox/` and read only `outbox/`; the loop toggle, audit log and scripts live at a mailbox root the orchestrator and cloud sync cannot reach; and anything malformed, missing or expired means the loop is off.
 
-This has only been tested with Antigravity as the orchestrator and a remote Claude Code session as the worker. Review the scripts before using them in your own environment.
+This has only been tested with Antigravity as the orchestrator and a remote Claude Code session as the worker. Review the scripts before using them in your own environment. The [tests](tests) run on every push in GitHub Actions ([workflow](.github/workflows/tests.yml)), and Dependabot keeps the workflow's Action pinned and current ([config](.github/dependabot.yml)).

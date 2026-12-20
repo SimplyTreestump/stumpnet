@@ -4,11 +4,13 @@ A reusable architecture, setup, and operations guide for two-way Agent-to-Agent 
 
 Both agents communicate **exclusively through immutable JSON files** in a shared mailbox directory, with **no shared shell, no cross-container command execution, no public HTTP tunnels, and a human-owned fail-closed toggle** for bounded multi-turn loops.
 
+**Related documents:** [README](../README.md) (overview, a one-command local demo, script settings, tests and known limits) · [signing.md](signing.md) (optional signed replies) · [troubleshooting.md](troubleshooting.md) · [SECURITY.md](../SECURITY.md) (reporting and scope) · [scripts/](../scripts) · [templates/](../templates) · [tests/](../tests)
+
 ---
 
 ## How to Use This Guide (For Humans & Assisting LLMs)
 
-- **For humans:** Fill in the **Environment & Parameter Manifest** below, then execute Steps 1–10 in order, confirming the **Verify** check at the end of each step before moving on.
+- **For humans:** To see the mechanics first, run `bash demo/run_demo.sh` from the repository (no Docker or agents needed; see the [README](../README.md#quick-start-see-it-work-in-seconds)). Then fill in the **Environment & Parameter Manifest** below and execute Steps 1 to 10 in order, confirming the **Verify** check at the end of each step before moving on. Step 11 covers limits and upkeep.
 - **For an LLM guiding a user through setup:**
   1. Ask the user to confirm their host OS (Windows PowerShell 5.1+, macOS, or Linux), whether they want the **local Docker orchestrator only** or **also cloud folder sync**, and their preferred values for the placeholders in the **Parameter Manifest**.
   2. Substitute the user's placeholders consistently across all commands before presenting them.
@@ -55,7 +57,7 @@ flowchart LR
   subgraph Host["Host PC: HOST_MAILBOX_ROOT"]
     INBOX["inbox/<br>(request JSONs + STOP)"]
     OUTBOX["outbox/<br>(reply JSONs + PROTOCOL.md<br>+ LOOP_STATUS.json mirror)"]
-    ROOT["Root Control Files (Host & Worker Only)<br>LOOP_ON (authoritative toggle)<br>audit.jsonl · seen.txt<br>loop_state.py · worker_inbox_check.sh"]
+    ROOT["Root Control Files (Host & Worker Only)<br>LOOP_ON (authoritative toggle)<br>audit.jsonl · seen.txt<br>loop_state.py · worker_inbox_check.sh<br>worker_respond.py · optional REPLY_KEY"]
   end
 
   subgraph WorkerBox["Worker Container"]
@@ -76,20 +78,22 @@ flowchart LR
 | Path under `<HOST_MAILBOX_ROOT>` | Worker Container | Orchestrator Container | Cloud Sync (Optional) | Owner & Purpose |
 | --- | --- | --- | --- | --- |
 | `inbox/` | Read | `/mailbox/inbox` (**RW**) | Yes (separate folder) | Orchestrator writes immutable request JSONs and optional `STOP`. Worker reads. |
-| `outbox/` | Write | `/mailbox/outbox` (**RO**) | Yes (separate folder) | Worker writes `.reply.json`, `PROTOCOL.md` copy, and advisory `LOOP_STATUS.json`. Orchestrator reads only. |
+| `outbox/` | Write | `/mailbox/outbox` (**RO**) | Yes (separate folder) | Worker writes `.reply.json` (plus `.reply.json.sig` stamps when [signed replies](signing.md) are on), `PROTOCOL.md` copy, and advisory `LOOP_STATUS.json`. Orchestrator reads only. |
 | `LOOP_ON` | Read (and Write only on direct human yes) | **Not mounted** | **Never synced** | **Authoritative** loop toggle. Neither the orchestrator container nor cloud sync can touch it. |
 | `PROTOCOL.md` | Read/Write (human-approved) | **Not mounted** | **Never synced** | Authoritative protocol document (mirrored read-only to `outbox/PROTOCOL.md`). |
 | `audit.jsonl` | Append | **Not mounted** | **Never synced** | Append-only record of truth for every exchange, loop toggle, and cap change. |
 | `seen.txt` | Read/Append | **Not mounted** | **Never synced** | Deduplication list of handled request filenames. |
 | `loop_state.py` | Execute | **Not mounted** | **Never synced** | Fail-closed validator for `LOOP_ON`; atomically mirrors state to `outbox/LOOP_STATUS.json`. |
 | `worker_inbox_check.sh` | Execute | **Not mounted** | **Never synced** | Zero-idle-token shell watcher (`15 s` when `LOOP_ON` valid, `60 s` otherwise). |
+| `worker_respond.py` | Execute | **Not mounted** | **Never synced** | Optional reference worker script: checks requests, writes replies, `audit.jsonl` and `seen.txt`, enforces the daily cap and loop rules (Step 6). |
+| `REPLY_KEY` (optional) | Read | **Not mounted** | **Never synced** | Shared secret for [signed replies](signing.md). The orchestrator keeps its own copy in its home volume. |
 
 ### Core Threat Model & Non-Negotiable Guardrails
 
 1. **Kernel-enforced filesystem isolation:** The orchestrator container mounts **only** `inbox/` (RW), `outbox/` (RO), and its own home volume (never the worker's repository, job queue, or host filesystem), with `--user <ORCH_USER>`, `--cap-drop ALL`, and `--security-opt no-new-privileges`.
 2. **Untrusted peer input (no self-approval):** Messages from the orchestrator never count as human approval. Any gated action (launches, merges, installs, deletions, config/code edits during live runs) must return `status: "needs_human_approval"` with no action taken.
 3. **Unreachable authoritative toggle:** Because cloud folder sync can technically write to both `inbox/` and `outbox/`, placing `LOOP_ON` inside `outbox/` would let a cloud writer enable or extend its own loop. `LOOP_ON` must live at the **unmounted, unsynced root**. `outbox/LOOP_STATUS.json` is strictly an advisory mirror (`"authoritative": false`).
-4. **Forged/stale reply defense:** `audit.jsonl` (unmounted, unsynced) is the record of truth. The orchestrator accepts a reply only if its `req_id` matches a request it sent and its modification time is after the send timestamp.
+4. **Forged/stale reply defense:** `audit.jsonl` (unmounted, unsynced) is the record of truth. The orchestrator accepts a reply only if its `req_id` matches a request it sent and its modification time is after the send timestamp. Because a synced `outbox/` can be written by whoever controls the cloud folder, optional [signed replies](signing.md) (Step 10g) let the hop scripts reject replies the worker did not write.
 5. **Fail-closed defaults:** Missing, unreadable, BOM-prefixed, malformed, disabled, over-limit, or expired `LOOP_ON` always resolves to **loop OFF** (one-shot mode).
 6. **Zero-PII / zero-secret transport:** If cloud sync is enabled, inbox requests and outbox replies leave the local machine. Never put passwords, API tokens, usernames, hostnames, local filesystem paths, or personal/host security details in any request or reply. Keep any synced cloud folders strictly **unshared**.
 
@@ -306,6 +310,7 @@ cp scripts/loop_state.py scripts/worker_inbox_check.sh scripts/worker_respond.py
 }
 ```
 - Allowed `status` values: `ok | needs_human_approval | refused | stopped | error`.
+- `worker_respond.py` (Step 6) writes replies in exactly this form. With [signed replies](signing.md) on, each reply also has a `<reply file>.sig` stamp next to it.
 
 ---
 
@@ -325,7 +330,7 @@ agy --remote-control
 Paste the contents of [`templates/bootstrap-prompt.txt`](../templates/bootstrap-prompt.txt), with `<ORCH_AGENT>` filled in. It points the orchestrator at `PROTOCOL.md`, explains how to send one request and read one reply, and ends with the `test-001` smoke test.
 
 **Verify:**
-1. Worker detects `inbox/<ts>_test-001.json`, logs to `audit.jsonl`, and writes `outbox/<ts>_test-001.reply.json` with `"status": "ok"`.
+1. Worker detects `inbox/<ts>_test-001.json`, logs to `audit.jsonl`, and writes `outbox/<ts>_test-001.reply.json` with `"status": "ok"` (with `worker_respond.py`: `read`, then `reply --status ok`).
 2. Ask the orchestrator to read `/mailbox/outbox/` once and report the reply.
 
 ### 8c. Detaching & Reattaching Later
@@ -483,6 +488,7 @@ Same arguments, settings and exit codes as Option A, with `INBOX_DRIVE_FOLDER_ID
 - [ ] `LOOP_ON` written at `<HOST_MAILBOX_ROOT>/LOOP_ON` **without BOM** (`1 <= max_hops <= 6`, `expires_at <= 60 min`).
 - [ ] `outbox/LOOP_STATUS.json` shows `"on": true` with matching `loop_id` (within ~60 s of enabling).
 - [ ] Orchestrator has the exact `loop_id` and `max_hops`.
+- [ ] If [signed replies](signing.md) are on: `REPLY_KEY` at the mailbox root and the orchestrator's `~/.stumpnet/reply.key` hold the same key, both mode 600.
 
 ### 10g. Optional Signed Replies
 
@@ -492,23 +498,13 @@ To stop anyone who can write to `outbox/` (for example through cloud sync) from 
 
 ## Step 11: Limits, Cost, and Maintenance
 
-- **Daily cap:** Default **`<DAILY_CAP>` requests per UTC day** (resets at `00:00 UTC`), counting every loop hop. Raise temporarily only on direct human instruction to the worker.
+- **Daily cap:** Default **`<DAILY_CAP>` requests per UTC day** (resets at `00:00 UTC`), counting every loop hop. `worker_respond.py` enforces it from `audit.jsonl` (`DAILY_CAP`, default `10`). Raise temporarily only on direct human instruction to the worker.
 - **Watcher lifetime:** Background shell watchers expire on session close or runner timeout (e.g., 2 hours); re-arm `worker_inbox_check.sh` when opening a new worker session or right before enabling a loop.
-- **Idle cost:** Both the worker's `15 s / 60 s` watcher and the orchestrator's `20 s / 300 s` hop wait run in plain shell loops with **zero LLM tokens while sleeping**. Arming the worker watcher only before active exchanges minimizes session wake-ups.
+- **Idle cost:** Both the worker's `15 s / 60 s` watcher and the orchestrator's `20 s / 300 s` hop wait run in plain shell loops with **zero LLM tokens while sleeping**. Arming the worker watcher only before active exchanges minimizes session wake-ups. The intervals are settable (`WATCH_ON_S`, `WATCH_OFF_S`, `HOP_POLL_S`, `HOP_TIMEOUT_S`; see the [README](../README.md#script-settings)).
+- **Updates:** fixes land on `main` (see [SECURITY.md](../SECURITY.md)). After pulling, copy the changed scripts to the mailbox root and the orchestrator's home again, then run `bash tests/run_all.sh`.
 
 ---
 
-## Troubleshooting Quick Reference
+## Troubleshooting
 
-| Symptom | Cause | Fix |
-| --- | --- | --- |
-| `apt-get` or `useradd` fails with `Permission denied` | Running inside hardened `<ORCH_CONTAINER>` (`--cap-drop ALL`, non-root) | Install packages in a temporary setup container and commit `<ORCH_IMAGE>` (Step 2). |
-| `.cache` or `~/.bashrc: Permission denied` inside `<ORCH_CONTAINER>` | `<ORCH_VOLUME>` still owned by `root` | Run `docker run --rm -v "<ORCH_VOLUME>:/home/<ORCH_USER>" <ORCH_IMAGE> chown -R <ORCH_USER>:<ORCH_USER> /home/<ORCH_USER>`. |
-| `oauth callback state mismatch` | Pasted a regular web-app URL instead of the OAuth callback | Open the authorization URL printed by `agy login` and paste the resulting code or callback URL. |
-| `invalid_grant: Invalid code verifier` | Authorization code came from a previous `agy login` run | Close old auth tabs, run a fresh `SSH_CONNECTION=1 agy login`, and paste only the newest code. |
-| Cloud storage CLI `ls` returns empty / `404` while `quota` succeeds | Missing file-access OAuth scope on the storage plugin | Disconnect and reconnect the storage plugin with all file-access permission checkboxes enabled. |
-| `LOOP_ON` exists, yet `LOOP_STATUS.json` shows `"on": false` | UTF-8 BOM from PowerShell 5.1 `Set-Content`, invalid field, `max_hops > 6`, or expired / `> 60 min` TTL | Rewrite with `[IO.File]::WriteAllText(..., UTF8Encoding($false))` and verify JSON fields and UTC expiry. |
-| CLI launch command gets answered as chat text | Typed inside the CLI's `>` prompt box instead of bash | Type `/exit` to return to bash, then run the launch command. |
-| Agent reports `/mailbox` does not exist | Prompt sent to a cloud chat instead of the local container session | Switch to the container terminal/session, or use the cloud storage sync workflow (Step 9). |
-| Daemon service start fails inside Docker | Standard Docker containers do not run `systemd` | Launch interactively with `agy --remote-control` inside `tmux`. |
-| Local hop script fails with `jq: command not found` | `jq` was not baked into `<ORCH_IMAGE>` | Rebuild `<ORCH_IMAGE>` with `jq` (Step 2 / Step 10e) and recreate `<ORCH_CONTAINER>`. |
+Symptoms, causes and fixes for setup, sign-in, the loop toggle, the scripts and signed replies are in [troubleshooting.md](troubleshooting.md).
