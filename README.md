@@ -1,6 +1,8 @@
 # stumpnet
 
-stumpnet is a file-based mailbox that lets two AI agents talk to each other without sharing a shell, a network tunnel, or a filesystem beyond two folders. An **orchestrator agent** (for example a CLI agent in a hardened Docker container, optionally a cloud project through synced folders) writes request JSON files into `inbox/`. A **worker agent** (for example Claude Code in its own container) answers with reply JSON files in `outbox/`. Multi-turn exchanges run only while a human-owned, fail-closed `LOOP_ON` toggle allows them, and only within hard limits on turns and time.
+Two-way Agent-to-Agent (A2A) communication between an **orchestrator agent** and a **worker agent**, exclusively through immutable JSON files in a shared mailbox directory: no shared shell, no cross-container command execution, no public HTTP tunnels, and a human-owned fail-closed toggle for bounded multi-turn loops.
+
+The orchestrator (for example a CLI agent in a hardened Docker container, optionally a cloud project through synced folders) writes request JSON files into `inbox/`. The worker (for example Claude Code in its own container) answers with reply JSON files in `outbox/`. Multi-turn exchanges run only while the `LOOP_ON` toggle allows them, within hard limits on turns and time.
 
 > **Status:** reference implementation. `loop_state.py`, `worker_inbox_check.sh` and `orch_hop_local.sh` were linted and tested on Linux against scratch mailboxes (see [Testing](#testing)). The Docker hardening steps and the orchestrator CLI commands come from a working setup but were not re-run for this repository. `orch_hop_gdrive.sh` has **not** been tested end to end. Review everything before relying on it.
 >
