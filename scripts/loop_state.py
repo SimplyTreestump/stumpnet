@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+# stumpnet: worker-side LOOP_ON validator and LOOP_STATUS.json mirror.
+"""Validate root LOOP_ON (not mounted, not synced) and mirror to outbox/LOOP_STATUS.json.
+Prints 'ON <loop_id> <max_hops> <expires_at>' or 'OFF <reason>'. Fail-closed."""
+import datetime as dt
+import json
+import os
+import re
+import tempfile
+
+# Mailbox root: $MAILBOX_ROOT if set, otherwise the directory this script lives in
+# (the guide places loop_state.py at the mailbox root).
+MAILBOX_ROOT = os.environ.get("MAILBOX_ROOT") or os.path.dirname(os.path.abspath(__file__))
+
+
+def evaluate_state() -> dict:
+    path = os.path.join(MAILBOX_ROOT, "LOOP_ON")
+    if not os.path.isfile(path) or os.path.islink(path):
+        return {"on": False, "reason": "missing"}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)  # Rejects UTF-8 BOM and invalid JSON
+        if data.get("enabled") is not True:
+            return {"on": False, "reason": "disabled"}
+        lid = data["loop_id"]
+        hops = data["max_hops"]
+        topic = data.get("topic", "")
+        if not (isinstance(lid, str) and re.fullmatch(r"[A-Za-z0-9_-]{3,40}", lid)):
+            raise ValueError("invalid loop_id")
+        if not (type(hops) is int and 1 <= hops <= 6):
+            raise ValueError("invalid max_hops")
+        if not (isinstance(topic, str) and len(topic) <= 200):
+            raise ValueError("invalid topic")
+        exp = dt.datetime.fromisoformat(data["expires_at"].replace("Z", "+00:00"))
+        if exp.tzinfo is None:
+            raise ValueError("naive expires_at")
+        now = dt.datetime.now(dt.timezone.utc)
+        made = dt.datetime.fromtimestamp(os.path.getmtime(path), dt.timezone.utc)
+        if exp > made + dt.timedelta(minutes=60):
+            return {"on": False, "reason": "ttl_over_60min"}
+        if now >= exp:
+            return {"on": False, "reason": "expired", "loop_id": lid}
+        return {
+            "on": True,
+            "loop_id": lid,
+            "max_hops": hops,
+            "expires_at": data["expires_at"],
+            "topic": topic,
+        }
+    except Exception:
+        return {"on": False, "reason": "malformed"}
+
+
+state = evaluate_state()
+mirror = os.path.join(MAILBOX_ROOT, "outbox", "LOOP_STATUS.json")
+payload = json.dumps(
+    {
+        **state,
+        "authoritative": False,
+        "note": "advisory mirror; worker enforces root LOOP_ON only",
+    },
+    indent=2,
+)
+try:
+    with open(mirror, "r", encoding="utf-8") as fh:
+        existing = fh.read()
+except OSError:
+    existing = None
+
+if existing != payload:
+    # outbox/ can be written by cloud sync, so never open a fixed temp name there:
+    # mkstemp creates a new file exclusively (a planted symlink cannot redirect the
+    # write), and os.replace swaps the directory entry without following a symlink.
+    fd, tmp = tempfile.mkstemp(prefix=".LOOP_STATUS.", suffix=".tmp", dir=os.path.dirname(mirror))
+    try:
+        os.fchmod(fd, 0o644)  # the orchestrator reads the mirror as another user
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp, mirror)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+if state["on"]:
+    print(f"ON {state['loop_id']} {state['max_hops']} {state['expires_at']}")
+else:
+    print(f"OFF {state['reason']}")

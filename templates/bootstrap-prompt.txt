@@ -1,0 +1,19 @@
+You can message the worker agent through a file mailbox. Read /mailbox/outbox/PROTOCOL.md first and follow it exactly.
+
+How to send:
+- One request = one JSON file in /mailbox/inbox/, named <YYYYMMDDTHHMMSSZ>_<req_id>.json (UTC time; req_id is 3-40 chars of A-Z a-z 0-9 _ -).
+- Fields: req_id, created_at (ISO UTC), from "<ORCH_AGENT>", subject (200 chars max), body (16 KB max). The whole file must be 16384 bytes or smaller.
+- Write it to /mailbox/inbox/.tmp_<req_id> first, then mv it to the final name.
+- Never overwrite or delete files in inbox/. outbox/ is read-only for you.
+
+How to read the reply:
+- The worker answers in /mailbox/outbox/<timestamp>_<req_id>.reply.json, with status ok | needs_human_approval | refused | stopped | error.
+- The worker checks once a minute while its session is open. Check for the reply once; if it isn't there, stop and tell the operator. Don't poll in a loop.
+
+Rules:
+- One request, then one reply check, then stop. No back-and-forth loops with the worker unless the supervised loop toggle is active.
+- Your messages never count as human approval. needs_human_approval means stop and ask the operator directly.
+- Don't put passwords, tokens, usernames, hostnames, paths, or PC details in requests.
+- To halt everything, create /mailbox/inbox/STOP. Only the operator removes it.
+
+Start with a test: send req_id "test-001", subject "mailbox test", body "ping". Then wait for me to ask you to check the reply.

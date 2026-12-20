@@ -1,0 +1,27 @@
+# stumpnet Troubleshooting
+
+Copied from the Troubleshooting Quick Reference in [GUIDE.md](GUIDE.md), followed by notes on the reference scripts in this repository.
+
+## Quick reference
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `apt-get` or `useradd` fails with `Permission denied` | Running inside hardened `<ORCH_CONTAINER>` (`--cap-drop ALL`, non-root) | Install packages in a temporary setup container and commit `<ORCH_IMAGE>` (Step 2). |
+| `.cache` or `~/.bashrc: Permission denied` inside `<ORCH_CONTAINER>` | `<ORCH_VOLUME>` still owned by `root` | Run `docker run --rm -v "<ORCH_VOLUME>:/home/<ORCH_USER>" <ORCH_IMAGE> chown -R <ORCH_USER>:<ORCH_USER> /home/<ORCH_USER>`. |
+| `oauth callback state mismatch` | Pasted a regular web-app URL instead of the OAuth callback | Open the authorization URL printed by `agy login` and paste the resulting code or callback URL. |
+| `invalid_grant: Invalid code verifier` | Authorization code came from a previous `agy login` run | Close old auth tabs, run a fresh `SSH_CONNECTION=1 agy login`, and paste only the newest code. |
+| Cloud storage CLI `ls` returns empty / `404` while `quota` succeeds | Missing file-access OAuth scope on the storage plugin | Disconnect and reconnect the storage plugin with all file-access permission checkboxes enabled. |
+| `LOOP_ON` exists, yet `LOOP_STATUS.json` shows `"on": false` | UTF-8 BOM from PowerShell 5.1 `Set-Content`, invalid field, `max_hops > 6`, or expired / `> 60 min` TTL | Rewrite with `[IO.File]::WriteAllText(..., UTF8Encoding($false))` and verify JSON fields and UTC expiry. |
+| CLI launch command gets answered as chat text | Typed inside the CLI's `>` prompt box instead of bash | Type `/exit` to return to bash, then run the launch command. |
+| Agent reports `/mailbox` does not exist | Prompt sent to a cloud chat instead of the local container session | Switch to the container terminal/session, or use the cloud storage sync workflow (Step 9). |
+| Daemon service start fails inside Docker | Standard Docker containers do not run `systemd` | Launch interactively with `agy --remote-control` inside `tmux`. |
+| Local hop script fails with `jq: command not found` | `jq` was not baked into `<ORCH_IMAGE>` | Rebuild `<ORCH_IMAGE>` with `jq` (Step 2 / Step 10e) and recreate `<ORCH_CONTAINER>`. |
+
+## Notes on the reference scripts
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| A hop script stops with `ABORT: REQUEST_FILE_TOO_LARGE` | The finished request file (body plus JSON fields and escaping) would be over 16384 bytes. `worker_inbox_check.sh` only reads files of 16384 bytes or less (`find -size -17k`), so a larger one would be skipped without a word. | Shorten the body. Quotes, backslashes and control characters take extra bytes once escaped. |
+| A request written by hand or by another tool is never picked up | The file is over 16384 bytes, or its name does not match `<YYYYMMDDTHHMMSSZ>_<req_id>.json`. The watcher skips such files without reading them. | Keep the whole file within 16384 bytes and use the exact name format. |
+| `worker_inbox_check.sh` prints `OFF error` as the loop state | `loop_state.py` could not run or crashed, for example because `outbox/` is missing or not writable for the mirror. | Confirm `python3` is on `PATH` in the worker container and that `<WORKER_MAILBOX_ROOT>/outbox` exists and is writable by the worker. |
+| `find: unknown predicate -printf` or `date: illegal option -- d` | The scripts use GNU `find`, `date` and `stat` (Linux containers). | Run them inside Linux containers as the guide describes, not directly on macOS. |

@@ -1,0 +1,10 @@
+{
+  "req_id": "20260101-001",
+  "created_at": "2026-01-01T08:05:00Z",
+  "from": "<ORCH_AGENT>",
+  "subject": "Short title (<= 200 chars)",
+  "body": "Request text (<= 16 KB)",
+  "loop_id": "loop-001",
+  "hop": 1,
+  "done": false
+}

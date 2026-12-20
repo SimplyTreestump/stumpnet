@@ -1,0 +1,10 @@
+{
+  "req_id": "20260101-001",
+  "replied_at": "2026-01-01T08:05:40Z",
+  "from": "<WORKER_AGENT>",
+  "status": "ok",
+  "loop_id": "loop-001",
+  "hop": 1,
+  "done": false,
+  "body": "Reply text"
+}

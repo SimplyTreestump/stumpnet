@@ -1,0 +1,9 @@
+{
+  "on": true,
+  "loop_id": "<LOOP_ID>",
+  "max_hops": 4,
+  "expires_at": "2026-01-01T09:00:00Z",
+  "topic": "Short description of supervised scope",
+  "authoritative": false,
+  "note": "advisory mirror; worker enforces root LOOP_ON only"
+}
