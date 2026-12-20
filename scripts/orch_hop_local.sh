@@ -6,6 +6,23 @@ set -euo pipefail
 INBOX="${MAILBOX_INBOX:-/mailbox/inbox}"
 OUTBOX="${MAILBOX_OUTBOX:-/mailbox/outbox}"
 ORCH_AGENT="${ORCH_AGENT:-orchestrator}"
+# Seconds between reply checks (default 20, as in the guide); the 300 s limit stays.
+HOP_POLL_S="${HOP_POLL_S:-20}"
+[[ "$HOP_POLL_S" =~ ^[1-9][0-9]?$ ]] && [ "$HOP_POLL_S" -le 60 ] || { echo "ABORT: INVALID_HOP_POLL_S"; exit 1; }
+# Reply wait limit in seconds (default and maximum 300, as in the guide).
+HOP_TIMEOUT_S="${HOP_TIMEOUT_S:-300}"
+[[ "$HOP_TIMEOUT_S" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$HOP_TIMEOUT_S" -le 300 ] || { echo "ABORT: INVALID_HOP_TIMEOUT_S"; exit 1; }
+
+# Opt-in signed replies (docs/signing.md): on only if this key file exists.
+KEY_FILE="${STUMPNET_REPLY_KEY_FILE:-${HOME:-/nonexistent}/.stumpnet/reply.key}"
+KEY_HEX=""
+if [ -e "$KEY_FILE" ] || [ -L "$KEY_FILE" ]; then
+  { [ -f "$KEY_FILE" ] && [ ! -L "$KEY_FILE" ]; } || { echo "ABORT: REPLY_KEY_NOT_A_REGULAR_FILE"; exit 1; }
+  [[ "$(stat -c %a "$KEY_FILE")" =~ 00$ ]] || { echo "ABORT: REPLY_KEY_PERMISSIONS (run chmod 600)"; exit 1; }
+  KEY_HEX=$(head -c 256 "$KEY_FILE" | tr -d ' \r\n')
+  [[ "$KEY_HEX" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "ABORT: REPLY_KEY_MALFORMED"; exit 1; }
+  command -v openssl >/dev/null || { echo "ABORT: OPENSSL_MISSING"; exit 1; }
+fi
 
 if [ "$#" -ne 6 ]; then
   echo "Usage: $0 LOOP_ID HOP DONE_FLAG REQ_ID SUBJECT BODY" >&2
@@ -69,12 +86,51 @@ jq -n \
 mv "$TMP_FILE" "$FINAL_FILE"
 echo "SENT: $(basename "$FINAL_FILE") (loop_id=$LOOP_ID hop=$HOP done=$DONE_FLAG)"
 
-# 4. Bounded wait (20s interval, 300s hard timeout)
+# Signed mode: accept a reply only if its .sig sidecar matches the HMAC of the
+# exact reply bytes and the reply names this request. Anything else is ignored
+# (a forged or half-synced reply must not end the wait early).
+if [ -n "$KEY_HEX" ]; then
+  WORK=$(mktemp -d)
+  trap 'rm -rf "$WORK"' EXIT
+  IGNORED=" "
+fi
+verified_reply() { # $1 = reply path; prints the verified copy's path or returns 1
+  local copy="$WORK/reply.json" want got
+  timeout 5 head -c 65536 -- "$1" > "$copy" 2>/dev/null || return 1
+  { [ -f "$1.sig" ] && [ ! -L "$1.sig" ]; } || return 1
+  got=$(timeout 5 head -c 200 -- "$1.sig" | tr -d '\r\n')
+  want=$(openssl dgst -sha256 -mac HMAC -macopt "hexkey:$KEY_HEX" -r "$copy" | cut -d' ' -f1)
+  [ "$got" = "hmac-sha256:$want" ] || return 1
+  jq -e --arg r "$REQ_ID" --arg l "$LOOP_ID" --argjson h "$HOP" \
+    '.req_id == $r and ((has("loop_id") | not) or .loop_id == $l) and ((has("hop") | not) or .hop == $h)' \
+    "$copy" >/dev/null 2>&1 || return 1
+  echo "$copy"
+}
+
+# 4. Bounded wait (HOP_POLL_S interval, 20 s by default; HOP_TIMEOUT_S limit, 300 s by default)
 ELAPSED=0
-while [ "$ELAPSED" -lt 300 ]; do
-  sleep 20
-  ELAPSED=$((ELAPSED + 20))
+while [ "$ELAPSED" -lt "$HOP_TIMEOUT_S" ]; do
+  sleep "$HOP_POLL_S"
+  ELAPSED=$((ELAPSED + HOP_POLL_S))
   [ -e "$INBOX/STOP" ] && { echo "ABORT: STOP_DETECTED"; exit 2; }
+
+  if [ -n "$KEY_HEX" ]; then
+    while IFS= read -r CAND; do
+      [ -n "$CAND" ] || continue
+      [ "$(stat -c %Y "$CAND")" -lt $((SEND_EPOCH - 5)) ] && continue
+      if COPY=$(verified_reply "$CAND"); then
+        echo "REPLY_FILE: $(basename "$CAND") (waited ${ELAPSED}s, signature verified)"
+        cat "$COPY"
+        echo ""
+        exit 0
+      fi
+      case "$IGNORED" in *" $(basename "$CAND") "*) ;; *)
+        echo "IGNORED_UNVERIFIED_REPLY: $(basename "$CAND") (missing or wrong signature, or wrong request)"
+        IGNORED="$IGNORED$(basename "$CAND") " ;;
+      esac
+    done < <(find "$OUTBOX" -maxdepth 1 -type f -name "*_${REQ_ID}.reply.json" | sort -r)
+    continue
+  fi
 
   MATCH=$(find "$OUTBOX" -maxdepth 1 -type f -name "*_${REQ_ID}.reply.json" | sort | tail -n 1)
   if [ -n "$MATCH" ]; then
@@ -87,5 +143,5 @@ while [ "$ELAPSED" -lt 300 ]; do
   fi
 done
 
-echo "TIMEOUT: No reply for $REQ_ID after 300s"
+echo "TIMEOUT: No reply for $REQ_ID after ${HOP_TIMEOUT_S}s"
 exit 8

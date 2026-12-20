@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+# stumpnet tests: a tiny local stand-in for the orchestrator's Drive tooling, so
+# orch_hop_gdrive.sh can be tested without Google Drive. Folder IDs are directory
+# names under $FAKE_GDRIVE_ROOT; file IDs are "<folder id>/<file name>".
+# It only mimics the commands the script uses; it says nothing about real Drive behavior.
+import datetime as dt
+import json
+import os
+import shutil
+import sys
+
+ROOT = os.environ["FAKE_GDRIVE_ROOT"]
+
+
+def opt(name):
+    a = sys.argv
+    return a[a.index(name) + 1] if name in a else None
+
+
+def main():
+    group, cmd = sys.argv[1], sys.argv[2]
+    if (group, cmd) == ("readonly", "ls"):
+        folder = sys.argv[3]
+        out = []
+        for name in sorted(os.listdir(os.path.join(ROOT, folder))):
+            p = os.path.join(ROOT, folder, name)
+            if os.path.isfile(p):
+                mt = dt.datetime.fromtimestamp(os.path.getmtime(p), dt.timezone.utc)
+                out.append({"id": f"{folder}/{name}", "name": name, "modifiedTime": mt.strftime("%Y-%m-%dT%H:%M:%S.000Z")})
+        print(json.dumps(out))
+    elif (group, cmd) == ("readonly", "download"):
+        shutil.copyfile(os.path.join(ROOT, sys.argv[3]), opt("--out"))
+    elif (group, cmd) == ("mutate", "upload"):
+        src, parent = sys.argv[3], opt("--parent")
+        shutil.copyfile(src, os.path.join(ROOT, parent, os.path.basename(src)))
+        print(json.dumps({"id": f"{parent}/{os.path.basename(src)}"}))
+    elif (group, cmd) == ("mutate", "rename"):
+        fid, new = sys.argv[3], sys.argv[4]
+        folder = fid.split("/", 1)[0]
+        os.rename(os.path.join(ROOT, fid), os.path.join(ROOT, folder, new))
+        print("{}")
+    else:
+        sys.exit(f"fake gdrive: unsupported command {sys.argv[1:]}")
+
+
+main()

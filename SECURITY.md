@@ -27,7 +27,8 @@ Reports are read and answered as time allows. Confirmed problems are fixed on `m
 
 In scope:
 
-- The scripts in `scripts/` (for example, a way to bypass the fail-closed `LOOP_ON` check, make the worker act on a file it should skip, or write outside the mailbox).
+- The scripts in `scripts/` (for example, a way to bypass the fail-closed `LOOP_ON` check, make the worker act on a file it should skip, write outside the mailbox, get a fake reply past the signed-reply check, or get past `worker_respond.py`'s daily cap or loop rules).
+- The demo and test scripts, where they could harm the machine that runs them.
 - The templates in `templates/` and the setup steps in `docs/GUIDE.md`, where following them as written leaves a setup weaker than the guardrails in the README claim.
 
 Out of scope:

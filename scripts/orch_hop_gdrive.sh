@@ -9,10 +9,26 @@ set -euo pipefail
 INBOX_ID="${INBOX_DRIVE_FOLDER_ID:?Set INBOX_DRIVE_FOLDER_ID}"
 OUTBOX_ID="${OUTBOX_DRIVE_FOLDER_ID:?Set OUTBOX_DRIVE_FOLDER_ID}"
 ORCH_AGENT="${ORCH_AGENT:-orchestrator}"
+# Seconds between reply checks (default 20) and the reply wait limit (default and maximum 300).
+HOP_POLL_S="${HOP_POLL_S:-20}"
+[[ "$HOP_POLL_S" =~ ^[1-9][0-9]?$ ]] && [ "$HOP_POLL_S" -le 60 ] || { echo "ABORT: INVALID_HOP_POLL_S"; exit 1; }
+HOP_TIMEOUT_S="${HOP_TIMEOUT_S:-300}"
+[[ "$HOP_TIMEOUT_S" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$HOP_TIMEOUT_S" -le 300 ] || { echo "ABORT: INVALID_HOP_TIMEOUT_S"; exit 1; }
 
 if [ "$#" -ne 6 ]; then
   echo "Usage: $0 LOOP_ID HOP DONE_FLAG REQ_ID SUBJECT BODY" >&2
   exit 1
+fi
+
+# Opt-in signed replies (docs/signing.md): on only if this key file exists.
+KEY_FILE="${STUMPNET_REPLY_KEY_FILE:-${HOME:-/nonexistent}/.stumpnet/reply.key}"
+KEY_HEX=""
+if [ -e "$KEY_FILE" ] || [ -L "$KEY_FILE" ]; then
+  { [ -f "$KEY_FILE" ] && [ ! -L "$KEY_FILE" ]; } || { echo "ABORT: REPLY_KEY_NOT_A_REGULAR_FILE"; exit 1; }
+  [[ "$(stat -c %a "$KEY_FILE")" =~ 00$ ]] || { echo "ABORT: REPLY_KEY_PERMISSIONS (run chmod 600)"; exit 1; }
+  KEY_HEX=$(head -c 256 "$KEY_FILE" | tr -d ' \r\n')
+  [[ "$KEY_HEX" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "ABORT: REPLY_KEY_MALFORMED"; exit 1; }
+  command -v openssl >/dev/null || { echo "ABORT: OPENSSL_MISSING"; exit 1; }
 fi
 
 
@@ -81,14 +97,44 @@ test -n "$FILE_ID"
 gdrive mutate rename "$FILE_ID" "$FINAL_NAME" --json >/dev/null
 echo "SENT: $FINAL_NAME (loop_id=$LOOP_ID hop=$HOP done=$DONE_FLAG)"
 
-# 4. Bounded wait (20s interval, 300s hard timeout)
+# 4. Bounded wait (HOP_POLL_S interval, 20 s by default; HOP_TIMEOUT_S limit, 300 s by default)
 ELAPSED=0
-while [ "$ELAPSED" -lt 300 ]; do
-  sleep 20
-  ELAPSED=$((ELAPSED + 20))
+while [ "$ELAPSED" -lt "$HOP_TIMEOUT_S" ]; do
+  sleep "$HOP_POLL_S"
+  ELAPSED=$((ELAPSED + HOP_POLL_S))
   gdrive readonly ls "$INBOX_ID" --json | jq -e '.[] | select(.name == "STOP")' >/dev/null && { echo "ABORT: STOP_DETECTED"; exit 2; }
 
   CUR_OUTBOX=$(gdrive readonly ls "$OUTBOX_ID" --json)
+
+  if [ -n "$KEY_HEX" ]; then
+    # Signed mode: try every reply for this request, newest first, and accept the
+    # first whose .sig matches the HMAC of its exact bytes and that names this request.
+    CANDS=$(echo "$CUR_OUTBOX" | jq -c --arg re "_${REQ_ID}\\.reply\\.json$" '[.[] | select(.name | test($re))] | sort_by(.modifiedTime) | reverse | .[]')
+    while IFS= read -r CAND; do
+      [ -n "$CAND" ] || continue
+      REPLY_MOD=$(echo "$CAND" | jq -r '.modifiedTime')
+      [ "$(date -u -d "$REPLY_MOD" +%s)" -lt $((SEND_EPOCH - 5)) ] && continue
+      REPLY_ID=$(echo "$CAND" | jq -r '.id')
+      REPLY_NAME=$(echo "$CAND" | jq -r '.name')
+      SIG_ID=$(echo "$CUR_OUTBOX" | jq -r --arg n "${REPLY_NAME}.sig" '[.[] | select(.name == $n)][0].id // empty')
+      [ -n "$SIG_ID" ] || continue
+      rm -f "$TMP_DIR/reply.json" "$TMP_DIR/reply.sig"
+      gdrive readonly download "$REPLY_ID" --out "$TMP_DIR/reply.json" >/dev/null || continue
+      gdrive readonly download "$SIG_ID" --out "$TMP_DIR/reply.sig" >/dev/null || continue
+      GOT=$(head -c 200 "$TMP_DIR/reply.sig" | tr -d '\r\n')
+      WANT=$(openssl dgst -sha256 -mac HMAC -macopt "hexkey:$KEY_HEX" -r "$TMP_DIR/reply.json" | cut -d' ' -f1)
+      [ "$GOT" = "hmac-sha256:$WANT" ] || continue
+      jq -e --arg r "$REQ_ID" --arg l "$LOOP_ID" --argjson h "$HOP" \
+        '.req_id == $r and ((has("loop_id") | not) or .loop_id == $l) and ((has("hop") | not) or .hop == $h)' \
+        "$TMP_DIR/reply.json" >/dev/null 2>&1 || continue
+      echo "REPLY_FILE: $REPLY_NAME (waited ${ELAPSED}s, signature verified)"
+      cat "$TMP_DIR/reply.json"
+      echo ""
+      exit 0
+    done <<< "$CANDS"
+    continue
+  fi
+
   MATCH=$(echo "$CUR_OUTBOX" | jq -c --arg re "_${REQ_ID}\\.reply\\.json$" '[.[] | select(.name | test($re))] | sort_by(.modifiedTime) | last // empty')
   if [ -n "$MATCH" ]; then
     REPLY_MOD=$(echo "$MATCH" | jq -r '.modifiedTime')
@@ -104,5 +150,5 @@ while [ "$ELAPSED" -lt 300 ]; do
   fi
 done
 
-echo "TIMEOUT: No reply for $REQ_ID after 300s"
+echo "TIMEOUT: No reply for $REQ_ID after ${HOP_TIMEOUT_S}s"
 exit 8

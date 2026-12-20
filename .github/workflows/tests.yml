@@ -1,0 +1,40 @@
+# stumpnet: lint and test on every push and pull request.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+# Read-only token: this workflow never writes to the repository.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # Pinned to a commit; Dependabot (.github/dependabot.yml) proposes updates.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Tool versions
+        run: |
+          shellcheck --version | head -n 2
+          python3 --version
+          jq --version
+          openssl version
+
+      - name: Lint
+        run: |
+          shellcheck -S warning scripts/*.sh tests/*.sh demo/*.sh
+          python3 -m py_compile scripts/*.py tests/fake_gdrive/gdrive
+
+      - name: Tests
+        run: bash tests/run_all.sh
+
+      - name: Demo
+        run: |
+          bash demo/run_demo.sh
+          bash demo/run_demo.sh --signed

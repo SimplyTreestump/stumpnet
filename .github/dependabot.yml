@@ -1,0 +1,8 @@
+# stumpnet has no package dependencies; the only thing Dependabot can track is
+# the GitHub Action used by the test workflow.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

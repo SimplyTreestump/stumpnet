@@ -14,8 +14,8 @@ import tempfile
 MAILBOX_ROOT = os.environ.get("MAILBOX_ROOT") or os.path.dirname(os.path.abspath(__file__))
 
 
-def evaluate_state() -> dict:
-    path = os.path.join(MAILBOX_ROOT, "LOOP_ON")
+def evaluate_state(root: str = MAILBOX_ROOT) -> dict:
+    path = os.path.join(root, "LOOP_ON")
     if not os.path.isfile(path) or os.path.islink(path):
         return {"on": False, "reason": "missing"}
     try:
@@ -52,47 +52,56 @@ def evaluate_state() -> dict:
         return {"on": False, "reason": "malformed"}
 
 
-state = evaluate_state()
-mirror = os.path.join(MAILBOX_ROOT, "outbox", "LOOP_STATUS.json")
-payload = json.dumps(
-    {
-        **state,
-        "authoritative": False,
-        "note": "advisory mirror; worker enforces root LOOP_ON only",
-    },
-    indent=2,
-)
-# Read the current mirror without following a symlink or blocking on a FIFO a
-# synced-folder writer may have planted, and read at most 64 KiB.
-existing = None
-try:
-    rfd = os.open(mirror, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        if stat.S_ISREG(os.fstat(rfd).st_mode):
-            existing = os.read(rfd, 65536).decode("utf-8", "replace")
-    finally:
-        os.close(rfd)
-except OSError:
+def write_mirror(state: dict, root: str = MAILBOX_ROOT) -> None:
+    """Atomically mirror state to outbox/LOOP_STATUS.json (advisory only)."""
+    mirror = os.path.join(root, "outbox", "LOOP_STATUS.json")
+    payload = json.dumps(
+        {
+            **state,
+            "authoritative": False,
+            "note": "advisory mirror; worker enforces root LOOP_ON only",
+        },
+        indent=2,
+    )
+    # Read the current mirror without following a symlink or blocking on a FIFO a
+    # synced-folder writer may have planted, and read at most 64 KiB.
     existing = None
-
-if existing != payload:
-    # outbox/ can be written by cloud sync, so never open a fixed temp name there:
-    # mkstemp creates a new file exclusively (a planted symlink cannot redirect the
-    # write), and os.replace swaps the directory entry without following a symlink.
-    fd, tmp = tempfile.mkstemp(prefix=".LOOP_STATUS.", suffix=".tmp", dir=os.path.dirname(mirror))
     try:
-        os.fchmod(fd, 0o644)  # the orchestrator reads the mirror as another user
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-        os.replace(tmp, mirror)
-    except BaseException:
+        rfd = os.open(mirror, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            if stat.S_ISREG(os.fstat(rfd).st_mode):
+                existing = os.read(rfd, 65536).decode("utf-8", "replace")
+        finally:
+            os.close(rfd)
+    except OSError:
+        existing = None
 
-if state["on"]:
-    print(f"ON {state['loop_id']} {state['max_hops']} {state['expires_at']}")
-else:
-    print(f"OFF {state['reason']}")
+    if existing != payload:
+        # outbox/ can be written by cloud sync, so never open a fixed temp name there:
+        # mkstemp creates a new file exclusively (a planted symlink cannot redirect the
+        # write), and os.replace swaps the directory entry without following a symlink.
+        fd, tmp = tempfile.mkstemp(prefix=".LOOP_STATUS.", suffix=".tmp", dir=os.path.dirname(mirror))
+        try:
+            os.fchmod(fd, 0o644)  # the orchestrator reads the mirror as another user
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp, mirror)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+
+def main() -> None:
+    state = evaluate_state()
+    write_mirror(state)
+    if state["on"]:
+        print(f"ON {state['loop_id']} {state['max_hops']} {state['expires_at']}")
+    else:
+        print(f"OFF {state['reason']}")
+
+
+if __name__ == "__main__":
+    main()

@@ -7,6 +7,9 @@ set -uo pipefail
 # Mailbox root: $MAILBOX_ROOT if set, otherwise the directory this script lives in.
 D="${MAILBOX_ROOT:-$(cd "$(dirname "$0")" && pwd)}"
 touch "$D/seen.txt"
+# Poll intervals in seconds (defaults from the guide: 15 while the loop is on, 60 otherwise).
+WATCH_ON_S="${WATCH_ON_S:-15}"
+WATCH_OFF_S="${WATCH_OFF_S:-60}"
 RE='^[0-9]{8}T[0-9]{6}Z_[A-Za-z0-9_-]{3,40}\.json$'
 last=""
 
@@ -29,7 +32,7 @@ while true; do
   fi
 
   case "$st" in
-    ON*) sleep 15 ;;
-    *)   sleep 60 ;;
+    ON*) sleep "$WATCH_ON_S" ;;
+    *)   sleep "$WATCH_OFF_S" ;;
   esac
 done

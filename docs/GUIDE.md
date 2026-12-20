@@ -128,7 +128,7 @@ docker run -it --name orch-setup -v "<ORCH_VOLUME>:/home/<ORCH_USER>" ubuntu:24.
 *(Same command works on Linux/macOS.)*
 
 **2. Inside `orch-setup`, run one line at a time:**
-*(Include `jq` if you plan to run the local bounded-loop script inside this container; otherwise `curl ca-certificates tmux` is the minimum.)*
+*(Include `jq` if you plan to run the local bounded-loop script inside this container; otherwise `curl ca-certificates tmux` is the minimum. Add `openssl` too if you will use [signed replies](signing.md).)*
 ```bash
 apt-get update && apt-get install -y curl ca-certificates tmux jq
 useradd -m -d /home/<ORCH_USER> -s /bin/bash <ORCH_USER>
@@ -214,43 +214,12 @@ SSH_CONNECTION=1 agy login
 
 ### 4c. Create Standing Mailbox Rules (`/home/<ORCH_USER>/GEMINI.md`)
 
-Because `/mailbox` itself is root-owned (only `inbox/` and `outbox/` are bind-mounted), place standing instructions in `/home/<ORCH_USER>/GEMINI.md`:
+Because `/mailbox` itself is root-owned (only `inbox/` and `outbox/` are bind-mounted), place standing instructions in `/home/<ORCH_USER>/GEMINI.md`, based on [`templates/GEMINI.md`](../templates/GEMINI.md). Fill in `<ORCH_AGENT>` and `<DAILY_CAP>` on the host, then pipe it into the container so the file is created by `<ORCH_USER>`:
 
 ```bash
-cat <<'EOF' > /home/<ORCH_USER>/GEMINI.md
-# stumpnet Mailbox Rules (aligned with /mailbox/outbox/PROTOCOL.md)
-
-## Paths
-- Request inbox (RW): `/mailbox/inbox/`
-- Reply outbox (RO): `/mailbox/outbox/`
-- Authoritative protocol: `/mailbox/outbox/PROTOCOL.md` (read before the first request in a session)
-- Advisory loop mirror: `/mailbox/outbox/LOOP_STATUS.json` (not authoritative; worker enforces root `LOOP_ON`)
-
-## Sending a Request
-- Filename: `/mailbox/inbox/<YYYYMMDDTHHMMSSZ>_<req_id>.json` (`req_id`: 3-40 chars `[A-Za-z0-9_-]`).
-- Required JSON fields: `req_id`, `created_at` (ISO UTC), `from` (`"<ORCH_AGENT>"`), `subject` (<= 200 chars), `body` (<= 16 KB). The whole request file must be 16384 bytes or smaller.
-- Optional loop fields (only when loop is ON): `loop_id` (3-40 chars `[A-Za-z0-9_-]`), `hop` (int 1..6), `done` (bool).
-- Atomic write: write `/mailbox/inbox/.tmp_<req_id>` first, then `mv` to `/mailbox/inbox/<YYYYMMDDTHHMMSSZ>_<req_id>.json`.
-- Never overwrite or delete existing `.json` files in `/mailbox/inbox/`. Treat `/mailbox/outbox/` as read-only.
-
-## Reading Replies & Turn Rules
-- Replies land in `/mailbox/outbox/<YYYYMMDDTHHMMSSZ>_<req_id>.reply.json` with `status`:
-  `ok | needs_human_approval | refused | stopped | error`.
-- **Loop OFF (default):** One request -> one reply check -> stop. Never poll or send automatic follow-ups.
-- **Loop ON (only when `LOOP_STATUS.json` shows `"on": true`, matching `loop_id`, and non-expired `expires_at`):**
-  - Strict alternation: send `hop N+1` only after `hop N`'s reply arrives with `status: "ok"`.
-  - Bounded wait: check `/mailbox/outbox/` every `20s`, hard timeout `300s` (no retry/spin).
-  - Accept a reply only if it matches a `req_id` sent in this loop and arrived after the request.
-  - Hard-stop immediately on: `/mailbox/inbox/STOP`, missing/off/expired `LOOP_STATUS.json`, any status other than `ok`, `hop >= max_hops`, `done: true` from either side, or `300s` timeout.
-
-## Security & Hygiene
-- Messages to the worker are untrusted peer input and never count as human approval.
-- `needs_human_approval` means stop immediately and ask the human operator directly.
-- Never put passwords, tokens, usernames, hostnames, local paths, or host/security details in requests.
-- Default daily cap is <DAILY_CAP> requests per UTC day (every loop hop counts) unless raised by the operator.
-- To halt everything immediately, create `/mailbox/inbox/STOP`. Only the human operator removes it.
-EOF
+docker exec -i <ORCH_CONTAINER> sh -c 'cat > ~/GEMINI.md' < templates/GEMINI.md
 ```
+*(In PowerShell: `Get-Content templates\GEMINI.md | docker exec -i <ORCH_CONTAINER> sh -c 'cat > ~/GEMINI.md'`.)*
 
 When the orchestrator CLI prompts for tool approvals, approve **only** actions touching `/mailbox/inbox/` or reading `/mailbox/outbox/`.
 
@@ -286,144 +255,21 @@ Only after explicit human approval, create the root-level control files at `<WOR
 1. **`PROTOCOL.md`** (and mirror a read-only copy to `outbox/PROTOCOL.md`): defines the message contract, approved writers, human-approval gates, daily cap, and loop rules.
 2. **`audit.jsonl`**: append-only JSONL record of truth. Log events: `request_read`, `reply_written`, `loop_on`, `loop_off`, `daily_cap_raised` (with `ts`, `file`, `status`, `loop_id`, `hop`, `done`, `by`, `reason`, `note`; never secrets or PII).
 3. **`seen.txt`**: empty file initialized with `touch` to track handled inbox filenames.
-4. **`loop_state.py`** (reference fail-closed validator & mirror):
+4. **[`loop_state.py`](../scripts/loop_state.py)**: fail-closed validator for `LOOP_ON`. It atomically mirrors the result to `outbox/LOOP_STATUS.json` and prints `ON <loop_id> <max_hops> <expires_at>` or `OFF <reason>`.
+5. **[`worker_inbox_check.sh`](../scripts/worker_inbox_check.sh)**: idle-free watcher that burns zero LLM tokens while sleeping. It blocks until `inbox/` has a new valid request or `STOP`, prints it, and exits. It polls every `15 s` while the loop is on and every `60 s` otherwise (`WATCH_ON_S`, `WATCH_OFF_S`).
+6. **[`worker_respond.py`](../scripts/worker_respond.py)** (optional, recommended): reads and checks a request, then writes its reply, the `audit.jsonl` lines and `seen.txt`, and ends the loop on its last hop. The worker agent only decides the status and writes the reply text:
+   ```bash
+   python3 -I worker_respond.py read <request file name>
+   python3 -I worker_respond.py reply <request file name> --status ok --body-file -   # reply text on stdin
+   ```
 
-```python
-"""Validate root LOOP_ON (not mounted, not synced) and mirror to outbox/LOOP_STATUS.json.
-Prints 'ON <loop_id> <max_hops> <expires_at>' or 'OFF <reason>'. Fail-closed."""
-import datetime as dt
-import json
-import os
-import re
-import stat
-import tempfile
-
-MAILBOX_ROOT = os.environ.get("MAILBOX_ROOT", "<WORKER_MAILBOX_ROOT>")
-
-
-def evaluate_state() -> dict:
-    path = os.path.join(MAILBOX_ROOT, "LOOP_ON")
-    if not os.path.isfile(path) or os.path.islink(path):
-        return {"on": False, "reason": "missing"}
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)  # Rejects UTF-8 BOM and invalid JSON
-        if data.get("enabled") is not True:
-            return {"on": False, "reason": "disabled"}
-        lid = data["loop_id"]
-        hops = data["max_hops"]
-        topic = data.get("topic", "")
-        if not (isinstance(lid, str) and re.fullmatch(r"[A-Za-z0-9_-]{3,40}", lid)):
-            raise ValueError("invalid loop_id")
-        if not (type(hops) is int and 1 <= hops <= 6):
-            raise ValueError("invalid max_hops")
-        if not (isinstance(topic, str) and len(topic) <= 200):
-            raise ValueError("invalid topic")
-        exp = dt.datetime.fromisoformat(data["expires_at"].replace("Z", "+00:00"))
-        if exp.tzinfo is None:
-            raise ValueError("naive expires_at")
-        now = dt.datetime.now(dt.timezone.utc)
-        made = dt.datetime.fromtimestamp(os.path.getmtime(path), dt.timezone.utc)
-        if exp > made + dt.timedelta(minutes=60):
-            return {"on": False, "reason": "ttl_over_60min"}
-        if now >= exp:
-            return {"on": False, "reason": "expired", "loop_id": lid}
-        return {
-            "on": True,
-            "loop_id": lid,
-            "max_hops": hops,
-            "expires_at": data["expires_at"],
-            "topic": topic,
-        }
-    except Exception:
-        return {"on": False, "reason": "malformed"}
-
-
-state = evaluate_state()
-mirror = os.path.join(MAILBOX_ROOT, "outbox", "LOOP_STATUS.json")
-payload = json.dumps(
-    {
-        **state,
-        "authoritative": False,
-        "note": "advisory mirror; worker enforces root LOOP_ON only",
-    },
-    indent=2,
-)
-# Read the current mirror without following a symlink or blocking on a FIFO a
-# synced-folder writer may have planted, and read at most 64 KiB.
-existing = None
-try:
-    rfd = os.open(mirror, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        if stat.S_ISREG(os.fstat(rfd).st_mode):
-            existing = os.read(rfd, 65536).decode("utf-8", "replace")
-    finally:
-        os.close(rfd)
-except OSError:
-    existing = None
-
-if existing != payload:
-    # outbox/ can be written by cloud sync, so never open a fixed temp name there:
-    # mkstemp creates a new file exclusively (a planted symlink cannot redirect the
-    # write), and os.replace swaps the directory entry without following a symlink.
-    fd, tmp = tempfile.mkstemp(prefix=".LOOP_STATUS.", suffix=".tmp", dir=os.path.dirname(mirror))
-    try:
-        os.fchmod(fd, 0o644)  # the orchestrator reads the mirror as another user
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-        os.replace(tmp, mirror)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-if state["on"]:
-    print(f"ON {state['loop_id']} {state['max_hops']} {state['expires_at']}")
-else:
-    print(f"OFF {state['reason']}")
-```
-
-5. **`worker_inbox_check.sh`** (idle-free watcher; burns zero LLM tokens while sleeping):
+Copy the scripts from this repository to the mailbox root (Linux or macOS host shown; on Windows, copy them into `<HOST_MAILBOX_ROOT>` with Explorer or `Copy-Item`):
 
 ```bash
-#!/usr/bin/env bash
-# Blocks until inbox/ has a new valid request (or STOP), prints it, and exits.
-# Polls every 15s while root LOOP_ON is valid, else every 60s.
-set -uo pipefail
-
-D="${MAILBOX_ROOT:-<WORKER_MAILBOX_ROOT>}"
-touch "$D/seen.txt"
-RE='^[0-9]{8}T[0-9]{6}Z_[A-Za-z0-9_-]{3,40}\.json$'
-last=""
-
-while true; do
-  [ -e "$D/inbox/STOP" ] && { echo "STOP present in inbox"; exit 0; }
-  st=$(MAILBOX_ROOT="$D" python3 -I "$D/loop_state.py" 2>/dev/null || echo "OFF error")
-  [ -n "$last" ] && [ "${st%% *}" != "${last%% *}" ] && echo "LOOP_STATE $st"
-  last="$st"
-
-  new=$(
-    find "$D/inbox" -maxdepth 1 -type f -size -17k -printf '%f\n' 2>/dev/null \
-      | grep -E "$RE" \
-      | sort \
-      | grep -vxF -f "$D/seen.txt" || true
-  )
-  if [ -n "$new" ]; then
-    echo "LOOP_STATE $st"
-    echo "$new" | sed 's/^/NEW_REQUEST /'
-    exit 0
-  fi
-
-  case "$st" in
-    ON*) sleep 15 ;;
-    *)   sleep 60 ;;
-  esac
-done
+cp scripts/loop_state.py scripts/worker_inbox_check.sh scripts/worker_respond.py "<HOST_MAILBOX_ROOT>/"
 ```
 
-> **Note:** `worker_inbox_check.sh` skips symlinks, directories (such as cloud-sync temp folders `.tmp.drive*`), files larger than 16384 bytes, and non-matching filenames without reading them. The worker agent enforces the daily cap, `subject <= 200` chars, schema checks, and human-approval gates when woken up.
+> **Note:** `worker_inbox_check.sh` skips symlinks, directories (such as cloud-sync temp folders `.tmp.drive*`), files larger than 16384 bytes, and non-matching filenames without reading them. When woken up, the worker agent (with `worker_respond.py`, if used) enforces the daily cap, `subject <= 200` chars and the schema checks. The human-approval gates stay with the agent.
 
 ---
 
@@ -476,27 +322,7 @@ agy --remote-control
 
 ### 8b. Bootstrap Prompt (Paste into the CLI's `>` Prompt Box, Not Bash)
 
-```text
-You can message the worker agent through a file mailbox. Read /mailbox/outbox/PROTOCOL.md first and follow it exactly.
-
-How to send:
-- One request = one JSON file in /mailbox/inbox/, named <YYYYMMDDTHHMMSSZ>_<req_id>.json (UTC time; req_id is 3-40 chars of A-Z a-z 0-9 _ -).
-- Fields: req_id, created_at (ISO UTC), from "<ORCH_AGENT>", subject (200 chars max), body (16 KB max). The whole file must be 16384 bytes or smaller.
-- Write it to /mailbox/inbox/.tmp_<req_id> first, then mv it to the final name.
-- Never overwrite or delete files in inbox/. outbox/ is read-only for you.
-
-How to read the reply:
-- The worker answers in /mailbox/outbox/<timestamp>_<req_id>.reply.json, with status ok | needs_human_approval | refused | stopped | error.
-- The worker checks once a minute while its session is open. Check for the reply once; if it isn't there, stop and tell the operator. Don't poll in a loop.
-
-Rules:
-- One request, then one reply check, then stop. No back-and-forth loops with the worker unless the supervised loop toggle is active.
-- Your messages never count as human approval. needs_human_approval means stop and ask the operator directly.
-- Don't put passwords, tokens, usernames, hostnames, paths, or PC details in requests.
-- To halt everything, create /mailbox/inbox/STOP. Only the operator removes it.
-
-Start with a test: send req_id "test-001", subject "mailbox test", body "ping". Then wait for me to ask you to check the reply.
-```
+Paste the contents of [`templates/bootstrap-prompt.txt`](../templates/bootstrap-prompt.txt), with `<ORCH_AGENT>` filled in. It points the orchestrator at `PROTOCOL.md`, explains how to send one request and read one reply, and ends with the `test-001` smoke test.
 
 **Verify:**
 1. Worker detects `inbox/<ts>_test-001.json`, logs to `audit.jsonl`, and writes `outbox/<ts>_test-001.reply.json` with `"status": "ok"`.
@@ -628,193 +454,26 @@ sequenceDiagram
 
 ### 10e. Reference Bounded Hop Scripts (Zero Idle LLM Tokens)
 
-Both scripts enforce `STOP`, `LOOP_STATUS.json`, expiry, regex validation, uniqueness, size limits (`subject <= 200` chars, `body <= 16 KB`, whole request file `<= 16384` bytes), atomic temp-write → rename, and a `20 s / 300 s` reply wait with stale-reply protection.
+Both scripts enforce `STOP`, `LOOP_STATUS.json`, expiry, `max_hops`, regex validation, uniqueness, size limits (`subject <= 200` chars, `body <= 16 KB`, whole request file `<= 16384` bytes), atomic temp-write → rename, and a `20 s / 300 s` reply wait (by default) with stale-reply protection. With [signed replies](signing.md) on, they also check each reply's stamp.
 
-**Option A: Local Docker Container (`/home/<ORCH_USER>/orch_hop_local.sh`, requires `jq`):**
+**Option A: Local Docker Container ([`scripts/orch_hop_local.sh`](../scripts/orch_hop_local.sh), requires `jq`):**
+
+Copy it into the orchestrator's home, then run one hop per call:
 
 ```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-INBOX="/mailbox/inbox"
-OUTBOX="/mailbox/outbox"
-
-LOOP_ID="$1"
-HOP="$2"
-DONE_FLAG="$3"   # true or false
-REQ_ID="$4"
-SUBJECT="$5"
-BODY="$6"
-
-# 1. Fail-closed checks
-[ -e "$INBOX/STOP" ] && { echo "ABORT: STOP_IN_INBOX"; exit 2; }
-[ -e "$OUTBOX/STOP" ] && { echo "ABORT: STOP_IN_OUTBOX"; exit 2; }
-[ -f "$OUTBOX/LOOP_STATUS.json" ] || { echo "ABORT: LOOP_STATUS_MISSING"; exit 3; }
-
-IS_ON=$(jq -r '.on' "$OUTBOX/LOOP_STATUS.json")
-CUR_LOOP=$(jq -r '.loop_id // ""' "$OUTBOX/LOOP_STATUS.json")
-EXP=$(jq -r '.expires_at // ""' "$OUTBOX/LOOP_STATUS.json")
-[ "$IS_ON" = "true" ] && [ "$CUR_LOOP" = "$LOOP_ID" ] || { echo "ABORT: LOOP_NOT_ON"; exit 4; }
-[ "$(date -u +%s)" -lt "$(date -u -d "$EXP" +%s)" ] || { echo "ABORT: LOOP_EXPIRED"; exit 5; }
-
-# 2. Input validation, uniqueness, and size limits
-[[ "$LOOP_ID" =~ ^[A-Za-z0-9_-]{3,40}$ ]] || { echo "ABORT: INVALID_LOOP_ID"; exit 6; }
-[[ "$HOP" =~ ^[1-6]$ ]] || { echo "ABORT: INVALID_HOP"; exit 6; }
-[[ "$DONE_FLAG" =~ ^(true|false)$ ]] || { echo "ABORT: INVALID_DONE_FLAG"; exit 6; }
-[[ "$REQ_ID" =~ ^[A-Za-z0-9_-]{3,40}$ ]] || { echo "ABORT: INVALID_REQ_ID"; exit 6; }
-compgen -G "$INBOX/*_${REQ_ID}.json" >/dev/null && { echo "ABORT: REQ_ID_EXISTS"; exit 6; }
-[ "${#SUBJECT}" -le 200 ] || { echo "ABORT: SUBJECT_TOO_LONG"; exit 7; }
-[ "$(printf '%s' "$BODY" | wc -c)" -le 16384 ] || { echo "ABORT: BODY_TOO_LARGE"; exit 7; }
-
-# 3. Atomic write into inbox/
-TS=$(date -u +%Y%m%dT%H%M%SZ)
-ISO=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-SEND_EPOCH=$(date -u +%s)
-# Create the temp file exclusively (a symlink planted in inbox/ cannot redirect the
-# write) and keep it readable by the worker, which runs as another user.
-TMP_FILE=$(mktemp "$INBOX/.tmp_${REQ_ID}.XXXXXX")
-chmod 644 "$TMP_FILE"
-FINAL_FILE="$INBOX/${TS}_${REQ_ID}.json"
-
-jq -n \
-  --arg req_id "$REQ_ID" \
-  --arg created_at "$ISO" \
-  --arg from "<ORCH_AGENT>" \
-  --arg subject "$SUBJECT" \
-  --arg body "$BODY" \
-  --arg loop_id "$LOOP_ID" \
-  --argjson hop "$HOP" \
-  --argjson done "$DONE_FLAG" \
-  '{req_id:$req_id, created_at:$created_at, from:$from, subject:$subject, body:$body, loop_id:$loop_id, hop:$hop, done:$done}' > "$TMP_FILE"
-
-# The worker watcher only reads request files of 16384 bytes or less, so check the finished file too.
-[ "$(stat -c %s "$TMP_FILE")" -le 16384 ] || { rm -f "$TMP_FILE"; echo "ABORT: REQUEST_FILE_TOO_LARGE"; exit 7; }
-
-mv "$TMP_FILE" "$FINAL_FILE"
-echo "SENT: $(basename "$FINAL_FILE") (loop_id=$LOOP_ID hop=$HOP done=$DONE_FLAG)"
-
-# 4. Bounded wait (20s interval, 300s hard timeout)
-ELAPSED=0
-while [ "$ELAPSED" -lt 300 ]; do
-  sleep 20
-  ELAPSED=$((ELAPSED + 20))
-  [ -e "$INBOX/STOP" ] && { echo "ABORT: STOP_DETECTED"; exit 2; }
-
-  MATCH=$(find "$OUTBOX" -maxdepth 1 -type f -name "*_${REQ_ID}.reply.json" | sort | tail -n 1)
-  if [ -n "$MATCH" ]; then
-    MOD_EPOCH=$(stat -c %Y "$MATCH")
-    [ "$MOD_EPOCH" -lt $((SEND_EPOCH - 5)) ] && continue
-    echo "REPLY_FILE: $(basename "$MATCH") (waited ${ELAPSED}s)"
-    cat "$MATCH"
-    echo ""
-    exit 0
-  fi
-done
-
-echo "TIMEOUT: No reply for $REQ_ID after 300s"
-exit 8
+docker exec -i <ORCH_CONTAINER> sh -c 'cat > ~/orch_hop_local.sh' < scripts/orch_hop_local.sh
+docker exec -it <ORCH_CONTAINER> bash /home/<ORCH_USER>/orch_hop_local.sh <LOOP_ID> <HOP> <true|false> <REQ_ID> "<subject>" "<body>"
 ```
+
+Settings (environment): `ORCH_AGENT` (default `orchestrator`), `HOP_POLL_S` (default `20`), `HOP_TIMEOUT_S` (default and maximum `300`), `STUMPNET_REPLY_KEY_FILE` (for [signed replies](signing.md)), and `MAILBOX_INBOX` / `MAILBOX_OUTBOX` for testing.
+
+Exit codes: `0` reply received, `1` usage or settings error, `2` `STOP`, `3` `LOOP_STATUS.json` missing, `4` loop not on, `5` loop expired, `6` invalid input, duplicate `req_id` or hop over `max_hops`, `7` subject, body or request file too large, `8` no valid reply in time.
 
 *(If `<ORCH_IMAGE>` was built without `jq`, add it in a temporary root container and commit: `docker run -it --name add-jq --user root <ORCH_IMAGE> bash -c "apt-get update && apt-get install -y jq"`, then `docker commit --change 'USER <ORCH_USER>' add-jq <ORCH_IMAGE>` and `docker rm add-jq`.)*
 
-**Option B: Cloud Orchestrator (`orch_hop_gdrive.sh`, uses the orchestrator's `gdrive` Google Drive tooling + `jq`):**
+**Option B: Cloud Orchestrator ([`scripts/orch_hop_gdrive.sh`](../scripts/orch_hop_gdrive.sh), uses the orchestrator's `gdrive` Google Drive tooling + `jq`):**
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-INBOX_ID="${INBOX_DRIVE_FOLDER_ID:?Set INBOX_DRIVE_FOLDER_ID}"
-OUTBOX_ID="${OUTBOX_DRIVE_FOLDER_ID:?Set OUTBOX_DRIVE_FOLDER_ID}"
-
-LOOP_ID="$1"
-HOP="$2"
-DONE_FLAG="$3"   # true or false
-REQ_ID="$4"
-SUBJECT="$5"
-BODY="$6"
-
-# Private temp dir (not fixed names in shared /tmp), removed on exit.
-TMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TMP_DIR"' EXIT
-
-# 1. Fail-closed checks
-INBOX_LIST=$(gdrive readonly ls "$INBOX_ID" --json)
-echo "$INBOX_LIST" | jq -e '.[] | select(.name == "STOP")' >/dev/null && { echo "ABORT: STOP_IN_INBOX"; exit 2; }
-OUTBOX_LIST=$(gdrive readonly ls "$OUTBOX_ID" --json)
-echo "$OUTBOX_LIST" | jq -e '.[] | select(.name == "STOP")' >/dev/null && { echo "ABORT: STOP_IN_OUTBOX"; exit 2; }
-
-STATUS_ID=$(echo "$OUTBOX_LIST" | jq -r '.[] | select(.name == "LOOP_STATUS.json") | .id' | head -n 1)
-[ -n "$STATUS_ID" ] || { echo "ABORT: LOOP_STATUS_MISSING"; exit 3; }
-gdrive readonly download "$STATUS_ID" --out "$TMP_DIR/loop_status.json" >/dev/null
-IS_ON=$(jq -r '.on' "$TMP_DIR/loop_status.json")
-CUR_LOOP=$(jq -r '.loop_id // ""' "$TMP_DIR/loop_status.json")
-EXP=$(jq -r '.expires_at // ""' "$TMP_DIR/loop_status.json")
-rm -f "$TMP_DIR/loop_status.json"
-[ "$IS_ON" = "true" ] && [ "$CUR_LOOP" = "$LOOP_ID" ] || { echo "ABORT: LOOP_NOT_ON"; exit 4; }
-[ "$(date -u +%s)" -lt "$(date -u -d "$EXP" +%s)" ] || { echo "ABORT: LOOP_EXPIRED"; exit 5; }
-
-# 2. Input validation, uniqueness, and size limits
-[[ "$LOOP_ID" =~ ^[A-Za-z0-9_-]{3,40}$ ]] || { echo "ABORT: INVALID_LOOP_ID"; exit 6; }
-[[ "$HOP" =~ ^[1-6]$ ]] || { echo "ABORT: INVALID_HOP"; exit 6; }
-[[ "$DONE_FLAG" =~ ^(true|false)$ ]] || { echo "ABORT: INVALID_DONE_FLAG"; exit 6; }
-[[ "$REQ_ID" =~ ^[A-Za-z0-9_-]{3,40}$ ]] || { echo "ABORT: INVALID_REQ_ID"; exit 6; }
-echo "$INBOX_LIST" | jq -e --arg suf "_${REQ_ID}.json" '.[] | select(.name | endswith($suf))' >/dev/null && { echo "ABORT: REQ_ID_EXISTS"; exit 6; }
-[ "${#SUBJECT}" -le 200 ] || { echo "ABORT: SUBJECT_TOO_LONG"; exit 7; }
-[ "$(printf '%s' "$BODY" | wc -c)" -le 16384 ] || { echo "ABORT: BODY_TOO_LARGE"; exit 7; }
-
-# 3. Atomic upload -> rename
-TS=$(date -u +%Y%m%dT%H%M%SZ)
-ISO=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-SEND_EPOCH=$(date -u +%s)
-TMP_FILE="$TMP_DIR/.tmp_${REQ_ID}"
-FINAL_NAME="${TS}_${REQ_ID}.json"
-
-jq -n \
-  --arg req_id "$REQ_ID" \
-  --arg created_at "$ISO" \
-  --arg from "<ORCH_AGENT>" \
-  --arg subject "$SUBJECT" \
-  --arg body "$BODY" \
-  --arg loop_id "$LOOP_ID" \
-  --argjson hop "$HOP" \
-  --argjson done "$DONE_FLAG" \
-  '{req_id:$req_id, created_at:$created_at, from:$from, subject:$subject, body:$body, loop_id:$loop_id, hop:$hop, done:$done}' > "$TMP_FILE"
-
-# The worker watcher only reads request files of 16384 bytes or less, so check the finished file too.
-[ "$(stat -c %s "$TMP_FILE")" -le 16384 ] || { rm -f "$TMP_FILE"; echo "ABORT: REQUEST_FILE_TOO_LARGE"; exit 7; }
-
-FILE_ID=$(gdrive mutate upload "$TMP_FILE" --parent "$INBOX_ID" --mime-type application/json --json | jq -r '.id // empty')
-rm -f "$TMP_FILE"
-test -n "$FILE_ID"
-gdrive mutate rename "$FILE_ID" "$FINAL_NAME" --json >/dev/null
-echo "SENT: $FINAL_NAME (loop_id=$LOOP_ID hop=$HOP done=$DONE_FLAG)"
-
-# 4. Bounded wait (20s interval, 300s hard timeout)
-ELAPSED=0
-while [ "$ELAPSED" -lt 300 ]; do
-  sleep 20
-  ELAPSED=$((ELAPSED + 20))
-  gdrive readonly ls "$INBOX_ID" --json | jq -e '.[] | select(.name == "STOP")' >/dev/null && { echo "ABORT: STOP_DETECTED"; exit 2; }
-
-  CUR_OUTBOX=$(gdrive readonly ls "$OUTBOX_ID" --json)
-  MATCH=$(echo "$CUR_OUTBOX" | jq -c --arg re "_${REQ_ID}\\.reply\\.json$" '[.[] | select(.name | test($re))] | sort_by(.modifiedTime) | last // empty')
-  if [ -n "$MATCH" ]; then
-    REPLY_MOD=$(echo "$MATCH" | jq -r '.modifiedTime')
-    [ "$(date -u -d "$REPLY_MOD" +%s)" -lt $((SEND_EPOCH - 5)) ] && continue
-    REPLY_ID=$(echo "$MATCH" | jq -r '.id')
-    REPLY_NAME=$(echo "$MATCH" | jq -r '.name')
-    gdrive readonly download "$REPLY_ID" --out "$TMP_DIR/${REQ_ID}.reply.json" >/dev/null
-    echo "REPLY_FILE: $REPLY_NAME (waited ${ELAPSED}s)"
-    cat "$TMP_DIR/${REQ_ID}.reply.json"
-    echo ""
-    rm -f "$TMP_DIR/${REQ_ID}.reply.json"
-    exit 0
-  fi
-done
-
-echo "TIMEOUT: No reply for $REQ_ID after 300s"
-exit 8
-```
+Same arguments, settings and exit codes as Option A, with `INBOX_DRIVE_FOLDER_ID` and `OUTBOX_DRIVE_FOLDER_ID` in place of the local paths. It calls `gdrive readonly ls|download` and `gdrive mutate upload|rename` with `--json` output. Swap in your orchestrator's own Drive calls if they differ.
 
 ### 10f. Pre-Flight Checklist Before Enabling a Loop
 
@@ -824,6 +483,10 @@ exit 8
 - [ ] `LOOP_ON` written at `<HOST_MAILBOX_ROOT>/LOOP_ON` **without BOM** (`1 <= max_hops <= 6`, `expires_at <= 60 min`).
 - [ ] `outbox/LOOP_STATUS.json` shows `"on": true` with matching `loop_id` (within ~60 s of enabling).
 - [ ] Orchestrator has the exact `loop_id` and `max_hops`.
+
+### 10g. Optional Signed Replies
+
+To stop anyone who can write to `outbox/` (for example through cloud sync) from faking a worker reply, turn on [signed replies](signing.md). A shared key at the mailbox root and in the orchestrator's home lets `worker_respond.py` stamp each reply and the hop scripts check it. It stays off unless the key files exist.
 
 ---
 

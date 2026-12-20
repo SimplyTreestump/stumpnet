@@ -28,6 +28,8 @@
 - Fields: `req_id`, `replied_at`, `from` (`"<WORKER_AGENT>"`), `status`, `body`, and `loop_id`, `hop`, `done` when the request was part of a loop.
 - `status` is one of `ok`, `needs_human_approval`, `refused`, `stopped`, `error`.
 - The orchestrator accepts a reply only if its `req_id` matches a request it sent and the reply arrived after that request.
+- With signed replies on (`REPLY_KEY` at the mailbox root, see `docs/signing.md` in the stumpnet repository), every reply has a `<reply>.sig` stamp, and the orchestrator's hop script ignores any reply whose stamp is missing or wrong.
+- `worker_respond.py` (optional) writes replies, `audit.jsonl` lines and `seen.txt` in this format, enforces the daily cap and loop rules, and signs replies when a key is set.
 
 ## Human-approval gates
 
