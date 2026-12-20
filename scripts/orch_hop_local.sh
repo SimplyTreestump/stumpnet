@@ -14,9 +14,13 @@ HOP_POLL_S="${HOP_POLL_S:-20}"
 HOP_TIMEOUT_S="${HOP_TIMEOUT_S:-300}"
 [[ "$HOP_TIMEOUT_S" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$HOP_TIMEOUT_S" -le 300 ] || { echo "ABORT: INVALID_HOP_TIMEOUT_S"; exit 1; }
 
-# Opt-in signed replies (docs/signing.md): on only if this key file exists.
+# Opt-in signed replies (docs/signing.md): on only if this key file exists
+# (or if STUMPNET_REPLY_KEY_FILE is explicitly set, which fails closed if missing).
 KEY_FILE="${STUMPNET_REPLY_KEY_FILE:-${HOME:-/nonexistent}/.stumpnet/reply.key}"
 KEY_HEX=""
+if [ -n "${STUMPNET_REPLY_KEY_FILE:-}" ] && [ ! -e "$KEY_FILE" ] && [ ! -L "$KEY_FILE" ]; then
+  echo "ABORT: REPLY_KEY_MISSING"; exit 1
+fi
 if [ -e "$KEY_FILE" ] || [ -L "$KEY_FILE" ]; then
   { [ -f "$KEY_FILE" ] && [ ! -L "$KEY_FILE" ]; } || { echo "ABORT: REPLY_KEY_NOT_A_REGULAR_FILE"; exit 1; }
   [[ "$(stat -c %a "$KEY_FILE")" =~ 00$ ]] || { echo "ABORT: REPLY_KEY_PERMISSIONS (run chmod 600)"; exit 1; }
@@ -39,16 +43,19 @@ SUBJECT="$5"
 BODY="$6"
 
 # 1. Fail-closed checks
-[ -e "$INBOX/STOP" ] && { echo "ABORT: STOP_IN_INBOX"; exit 2; }
-[ -e "$OUTBOX/STOP" ] && { echo "ABORT: STOP_IN_OUTBOX"; exit 2; }
-[ -f "$OUTBOX/LOOP_STATUS.json" ] || { echo "ABORT: LOOP_STATUS_MISSING"; exit 3; }
+{ [ -e "$INBOX/STOP" ] || [ -L "$INBOX/STOP" ]; } && { echo "ABORT: STOP_IN_INBOX"; exit 2; }
+{ [ -e "$OUTBOX/STOP" ] || [ -L "$OUTBOX/STOP" ]; } && { echo "ABORT: STOP_IN_OUTBOX"; exit 2; }
+{ [ -f "$OUTBOX/LOOP_STATUS.json" ] && [ ! -L "$OUTBOX/LOOP_STATUS.json" ]; } || { echo "ABORT: LOOP_STATUS_MISSING"; exit 3; }
 
-IS_ON=$(jq -r '.on' "$OUTBOX/LOOP_STATUS.json")
-CUR_LOOP=$(jq -r '.loop_id // ""' "$OUTBOX/LOOP_STATUS.json")
-EXP=$(jq -r '.expires_at // ""' "$OUTBOX/LOOP_STATUS.json")
-MAX_HOPS=$(jq -r '.max_hops // ""' "$OUTBOX/LOOP_STATUS.json")
+IS_ON=$(jq -r '.on // empty' "$OUTBOX/LOOP_STATUS.json" 2>/dev/null) || { echo "ABORT: LOOP_NOT_ON"; exit 4; }
+CUR_LOOP=$(jq -r '.loop_id // ""' "$OUTBOX/LOOP_STATUS.json" 2>/dev/null) || { echo "ABORT: LOOP_NOT_ON"; exit 4; }
+EXP=$(jq -r '.expires_at // ""' "$OUTBOX/LOOP_STATUS.json" 2>/dev/null) || { echo "ABORT: LOOP_NOT_ON"; exit 4; }
+MAX_HOPS=$(jq -r '.max_hops // ""' "$OUTBOX/LOOP_STATUS.json" 2>/dev/null) || { echo "ABORT: LOOP_NOT_ON"; exit 4; }
 [ "$IS_ON" = "true" ] && [ "$CUR_LOOP" = "$LOOP_ID" ] || { echo "ABORT: LOOP_NOT_ON"; exit 4; }
-[ "$(date -u +%s)" -lt "$(date -u -d "$EXP" +%s)" ] || { echo "ABORT: LOOP_EXPIRED"; exit 5; }
+if [ -z "$EXP" ] || ! EXP_EPOCH=$(date -u -d "$EXP" +%s 2>/dev/null); then
+  echo "ABORT: LOOP_EXPIRED"; exit 5
+fi
+[ "$(date -u +%s)" -lt "$EXP_EPOCH" ] || { echo "ABORT: LOOP_EXPIRED"; exit 5; }
 
 # 2. Input validation, uniqueness, and size limits
 [[ "$LOOP_ID" =~ ^[A-Za-z0-9_-]{3,40}$ ]] || { echo "ABORT: INVALID_LOOP_ID"; exit 6; }
@@ -59,6 +66,14 @@ MAX_HOPS=$(jq -r '.max_hops // ""' "$OUTBOX/LOOP_STATUS.json")
 compgen -G "$INBOX/*_${REQ_ID}.json" >/dev/null && { echo "ABORT: REQ_ID_EXISTS"; exit 6; }
 [ "${#SUBJECT}" -le 200 ] || { echo "ABORT: SUBJECT_TOO_LONG"; exit 7; }
 [ "$(printf '%s' "$BODY" | wc -c)" -le 16384 ] || { echo "ABORT: BODY_TOO_LARGE"; exit 7; }
+
+TMP_FILE=""
+WORK=""
+cleanup() {
+  if [ -n "$TMP_FILE" ]; then rm -f "$TMP_FILE"; fi
+  if [ -n "$WORK" ]; then rm -rf "$WORK"; fi
+}
+trap cleanup EXIT
 
 # 3. Atomic write into inbox/
 TS=$(date -u +%Y%m%dT%H%M%SZ)
@@ -82,22 +97,27 @@ jq -n \
   '{req_id:$req_id, created_at:$created_at, from:$from, subject:$subject, body:$body, loop_id:$loop_id, hop:$hop, done:$done}' > "$TMP_FILE"
 
 # The worker watcher only reads request files of 16384 bytes or less, so check the finished file too.
-[ "$(stat -c %s "$TMP_FILE")" -le 16384 ] || { rm -f "$TMP_FILE"; echo "ABORT: REQUEST_FILE_TOO_LARGE"; exit 7; }
+[ "$(stat -c %s "$TMP_FILE")" -le 16384 ] || { echo "ABORT: REQUEST_FILE_TOO_LARGE"; exit 7; }
 
 mv "$TMP_FILE" "$FINAL_FILE"
+TMP_FILE=""
 echo "SENT: $(basename "$FINAL_FILE") (loop_id=$LOOP_ID hop=$HOP done=$DONE_FLAG)"
+
+WORK=$(mktemp -d)
+REPLY_RE="^[0-9]{8}T[0-9]{6}Z_${REQ_ID}\\.reply\\.json$"
+IGNORED=" "
+
+copy_bounded() { # $1 = source path, $2 = dest path; returns 1 if > 65536 bytes or unreadable
+  timeout 5 head -c 65537 -- "$1" > "$2" 2>/dev/null || return 1
+  [ "$(stat -c %s "$2")" -le 65536 ] || return 1
+}
 
 # Signed mode: accept a reply only if its .sig sidecar matches the HMAC of the
 # exact reply bytes and the reply names this request. Anything else is ignored
 # (a forged or half-synced reply must not end the wait early).
-if [ -n "$KEY_HEX" ]; then
-  WORK=$(mktemp -d)
-  trap 'rm -rf "$WORK"' EXIT
-  IGNORED=" "
-fi
 verified_reply() { # $1 = reply path; prints the verified copy's path or returns 1
   local copy="$WORK/reply.json" want got
-  timeout 5 head -c 65536 -- "$1" > "$copy" 2>/dev/null || return 1
+  copy_bounded "$1" "$copy" || return 1
   { [ -f "$1.sig" ] && [ ! -L "$1.sig" ]; } || return 1
   got=$(timeout 5 head -c 200 -- "$1.sig" | tr -d '\r\n')
   want=$(openssl dgst -sha256 -mac HMAC -macopt "hexkey:$KEY_HEX" -r "$copy" | cut -d' ' -f1)
@@ -113,35 +133,36 @@ ELAPSED=0
 while [ "$ELAPSED" -lt "$HOP_TIMEOUT_S" ]; do
   sleep "$HOP_POLL_S"
   ELAPSED=$((ELAPSED + HOP_POLL_S))
-  [ -e "$INBOX/STOP" ] && { echo "ABORT: STOP_DETECTED"; exit 2; }
+  { [ -e "$INBOX/STOP" ] || [ -L "$INBOX/STOP" ]; } && { echo "ABORT: STOP_DETECTED"; exit 2; }
 
-  if [ -n "$KEY_HEX" ]; then
-    while IFS= read -r CAND; do
-      [ -n "$CAND" ] || continue
-      [ "$(stat -c %Y "$CAND")" -lt $((SEND_EPOCH - 5)) ] && continue
+  while IFS= read -r CAND; do
+    [ -n "$CAND" ] || continue
+    BASE=$(basename "$CAND")
+    [[ "$BASE" =~ $REPLY_RE ]] || continue
+    [ "$(stat -c %Y "$CAND")" -lt $((SEND_EPOCH - 5)) ] && continue
+
+    if [ -n "$KEY_HEX" ]; then
       if COPY=$(verified_reply "$CAND"); then
-        echo "REPLY_FILE: $(basename "$CAND") (waited ${ELAPSED}s, signature verified)"
+        echo "REPLY_FILE: $BASE (waited ${ELAPSED}s, signature verified)"
         cat "$COPY"
         echo ""
         exit 0
       fi
-      case "$IGNORED" in *" $(basename "$CAND") "*) ;; *)
-        echo "IGNORED_UNVERIFIED_REPLY: $(basename "$CAND") (missing or wrong signature, or wrong request)"
-        IGNORED="$IGNORED$(basename "$CAND") " ;;
+      case "$IGNORED" in *" $BASE "*) ;; *)
+        echo "IGNORED_UNVERIFIED_REPLY: $BASE (missing or wrong signature, or wrong request)"
+        IGNORED="$IGNORED$BASE " ;;
       esac
-    done < <(find "$OUTBOX" -maxdepth 1 -type f -name "*_${REQ_ID}.reply.json" | sort -r)
-    continue
-  fi
-
-  MATCH=$(find "$OUTBOX" -maxdepth 1 -type f -name "*_${REQ_ID}.reply.json" | sort | tail -n 1)
-  if [ -n "$MATCH" ]; then
-    MOD_EPOCH=$(stat -c %Y "$MATCH")
-    [ "$MOD_EPOCH" -lt $((SEND_EPOCH - 5)) ] && continue
-    echo "REPLY_FILE: $(basename "$MATCH") (waited ${ELAPSED}s)"
-    cat "$MATCH"
-    echo ""
-    exit 0
-  fi
+    else
+      COPY="$WORK/reply.json"
+      if copy_bounded "$CAND" "$COPY" \
+         && jq -e --arg r "$REQ_ID" '.req_id == $r' "$COPY" >/dev/null 2>&1; then
+        echo "REPLY_FILE: $BASE (waited ${ELAPSED}s)"
+        cat "$COPY"
+        echo ""
+        exit 0
+      fi
+    fi
+  done < <(find "$OUTBOX" -maxdepth 1 -type f -name "*_${REQ_ID}.reply.json" | sort -r)
 done
 
 echo "TIMEOUT: No reply for $REQ_ID after ${HOP_TIMEOUT_S}s"

@@ -11,11 +11,16 @@ touch "$D/seen.txt"
 # Poll intervals in seconds (defaults from the guide: 15 while the loop is on, 60 otherwise).
 WATCH_ON_S="${WATCH_ON_S:-15}"
 WATCH_OFF_S="${WATCH_OFF_S:-60}"
+[[ "$WATCH_ON_S" =~ ^[1-9][0-9]*$ ]] || { echo "ABORT: INVALID_WATCH_ON_S" >&2; exit 1; }
+[[ "$WATCH_OFF_S" =~ ^[1-9][0-9]*$ ]] || { echo "ABORT: INVALID_WATCH_OFF_S" >&2; exit 1; }
 RE='^[0-9]{8}T[0-9]{6}Z_[A-Za-z0-9_-]{3,40}\.json$'
 last=""
 
 while true; do
-  [ -e "$D/inbox/STOP" ] && { echo "STOP present in inbox"; exit 0; }
+  if [ -e "$D/inbox/STOP" ] || [ -L "$D/inbox/STOP" ]; then
+    echo "STOP present in inbox"
+    exit 0
+  fi
   st=$(MAILBOX_ROOT="$D" python3 -I "$D/loop_state.py" 2>/dev/null || echo "OFF error")
   [ -n "$last" ] && [ "${st%% *}" != "${last%% *}" ] && echo "LOOP_STATE $st"
   last="$st"

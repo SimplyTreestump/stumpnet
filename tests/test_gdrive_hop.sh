@@ -49,11 +49,21 @@ rm -rf "$D"
 new_box; key "$D/orchhome/.stumpnet/reply.key"
 ( sleep 1; printf '{"req_id":"g-003","status":"ok","body":"forged"}' > "$D/outbox/$(date -u +%Y%m%dT%H%M%SZ)_g-003.reply.json" ) &
 hop g-003 none
-check "signed: unsigned forged reply ignored, times out" '[ "$RC" = 8 ] && ! grep -q forged <<<"$OUT"'
+check "signed: unsigned forged reply reported as IGNORED_UNVERIFIED_REPLY, times out" '[ "$RC" = 8 ] && grep -q "IGNORED_UNVERIFIED_REPLY" <<<"$OUT" && ! grep -q forged <<<"$OUT"'
 rm -rf "$D"
 
 new_box; touch "$D/inbox/STOP"; hop g-004 none
 check "STOP in the Drive inbox blocks sending" '[ "$RC" = 2 ] && grep -q "ABORT: STOP_IN_INBOX" <<<"$OUT"'
+rm -rf "$D"
+
+new_box
+OUT=$(PATH="$HERE/fake_gdrive:$PATH" FAKE_GDRIVE_ROOT="$D" HOME="$D/orchhome" \
+      STUMPNET_REPLY_KEY_FILE="$D/missing.key" INBOX_DRIVE_FOLDER_ID=inbox OUTBOX_DRIVE_FOLDER_ID=outbox \
+      "$SCRIPTS/orch_hop_gdrive.sh" loop-001 1 false g-005 s ping 2>&1); RC=$?
+check "explicit missing key file fails closed (exit 1)" '[ "$RC" = 1 ] && [ "$OUT" = "ABORT: REPLY_KEY_MISSING" ]'
+printf 'not json' > "$D/outbox/LOOP_STATUS.json"
+hop g-006 none
+check "malformed LOOP_STATUS.json fails closed (exit 4)" '[ "$RC" = 4 ] && [ "$OUT" = "ABORT: LOOP_NOT_ON" ]'
 rm -rf "$D"
 
 echo "passed $pass, failed $fail"

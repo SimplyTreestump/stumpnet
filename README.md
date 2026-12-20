@@ -105,10 +105,11 @@ All settings are environment variables with defaults that match the guide:
 | `loop_state.py`, `worker_inbox_check.sh`, `worker_respond.py` | `MAILBOX_ROOT` | The directory the script is in (the guide places them at the mailbox root) |
 | `worker_inbox_check.sh` | `WATCH_ON_S`, `WATCH_OFF_S` | `15`, `60` (seconds between checks with the loop on or off) |
 | `worker_respond.py` | `DAILY_CAP`, `WORKER_AGENT` | `10`, `worker` |
+| `worker_respond.py` | `STUMPNET_WORKER_REPLY_KEY_FILE` | `<MAILBOX_ROOT>/REPLY_KEY` (off when absent unless explicitly set, which fails closed) |
 | `orch_hop_local.sh` | `MAILBOX_INBOX`, `MAILBOX_OUTBOX` | `/mailbox/inbox`, `/mailbox/outbox` (the container paths from Step 3) |
 | both hop scripts | `ORCH_AGENT` | `orchestrator` |
 | both hop scripts | `HOP_POLL_S`, `HOP_TIMEOUT_S` | `20`, `300` (the timeout cannot be raised above 300) |
-| both hop scripts | `STUMPNET_REPLY_KEY_FILE` | `~/.stumpnet/reply.key` (signed replies are on only if it exists) |
+| both hop scripts | `STUMPNET_REPLY_KEY_FILE` | `~/.stumpnet/reply.key` (off when absent unless explicitly set, which fails closed) |
 | `orch_hop_gdrive.sh` | `INBOX_DRIVE_FOLDER_ID`, `OUTBOX_DRIVE_FOLDER_ID` | Required, no default |
 
 Both hop scripts take six arguments: `LOOP_ID HOP DONE_FLAG REQ_ID SUBJECT BODY`. For example:
@@ -132,10 +133,10 @@ On Linux with `python3`, `jq`, `openssl` and GNU coreutils, `bash tests/run_all.
 | Test | Checks |
 | --- | --- |
 | `test_loop_state.sh` (18) | Every fail-closed case for `LOOP_ON` (missing, BOM, disabled, bad `max_hops`, expired, TTL over 60 minutes, naive time, bad `loop_id`, not JSON, symlink, long topic), a valid toggle, and symlinks or a FIFO planted in `outbox/` against the mirror. |
-| `test_worker_respond.sh` (22) | Reply contract and bookkeeping, refusals (wrong `req_id`, BOM, oversize, symlink, bad name, bad hop), no second reply, `STOP`, the daily cap, and a full loop that turns itself off. |
-| `test_e2e_local.sh` (24) | Every refusal of the local hop script with its exit code, the watcher, a full request and reply, the 16384-byte size boundary, a planted temp-name symlink, and the timeout. |
+| `test_worker_respond.sh` (26) | Reply contract and bookkeeping, refusals (wrong `req_id`, BOM, oversize, symlink, bad name, bad hop), no second reply, `STOP`, the daily cap, strict hop progression (`hop_out_of_order`), explicit `STUMPNET_WORKER_REPLY_KEY_FILE`, and a full loop that turns itself off. |
+| `test_e2e_local.sh` (30) | Every refusal of the local hop script with its exit code (including broken-symlink `STOP`, malformed `LOOP_STATUS.json`, empty expiry, explicit missing key), the watcher, a full request and reply, unsigned `req_id` mismatch rejection, the 16384-byte size boundary, a planted temp-name symlink, and the timeout. |
 | `test_signing.sh` (10) | Signing off, a valid stamp, a tampered reply, a wrong key, a missing stamp, a forged reply next to the real one, a signed reply replayed for another request, and unsafe key files. |
-| `test_gdrive_hop.sh` (4) | `orch_hop_gdrive.sh` against a local stand-in for the Drive tooling: unsigned, signed, a forged reply, and `STOP`. |
+| `test_gdrive_hop.sh` (6) | `orch_hop_gdrive.sh` against a local stand-in for the Drive tooling: unsigned, signed, forged reply reporting (`IGNORED_UNVERIFIED_REPLY`), `STOP`, missing explicit key, and malformed `LOOP_STATUS.json`. |
 
 ## Known limits
 
