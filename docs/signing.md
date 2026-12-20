@@ -20,17 +20,17 @@ Signed replies stop anyone who can write to `outbox/` from passing off a fake re
    ```bash
    (umask 077; openssl rand -hex 32 > "<HOST_MAILBOX_ROOT>/REPLY_KEY")
    ```
-   On a Windows host, run the same line in a shell inside the worker container, with `<WORKER_MAILBOX_ROOT>` in place of `<HOST_MAILBOX_ROOT>`.
+   **Windows Docker Desktop note:** Windows folders bind-mounted into a Linux worker container often report mode `0777`/`0755` and ignore `chmod 600`, which causes `worker_respond.py` to refuse `<WORKER_MAILBOX_ROOT>/REPLY_KEY`. On Windows hosts, store the worker's key on a Linux-native path inside the worker container (for example `(umask 077; mkdir -p ~/.stumpnet && openssl rand -hex 32 > ~/.stumpnet/reply.key)`) and set `STUMPNET_WORKER_REPLY_KEY_FILE="$HOME/.stumpnet/reply.key"` when calling `worker_respond.py`.
 
-2. **Keep it at the mailbox root.** `REPLY_KEY` belongs at the root, next to `LOOP_ON`. That place is never mounted into the orchestrator container and never synced. Never put it in `inbox/` or `outbox/`. The worker refuses to reply at all if the file is a symlink, is not a regular file, is readable by group or others, or does not hold exactly 64 hex characters. A broken key stops replies instead of quietly sending them unsigned.
+2. **Keep it out of `inbox/` and `outbox/`.** By default `worker_respond.py` reads `<WORKER_MAILBOX_ROOT>/REPLY_KEY` (next to `LOOP_ON`, never mounted into the orchestrator container and never synced), or `STUMPNET_WORKER_REPLY_KEY_FILE` when set. Never put it in `inbox/` or `outbox/`. The worker refuses to reply at all if `STUMPNET_WORKER_REPLY_KEY_FILE` is explicitly set to a missing path, or if the key file is a symlink, is not a regular file, is readable by group or others, or does not hold exactly 64 hex characters. A broken key stops replies instead of quietly sending them unsigned.
 
-3. **Give the orchestrator a copy.** It goes in the orchestrator's own home volume, by default `/home/<ORCH_USER>/.stumpnet/reply.key`. Set `STUMPNET_REPLY_KEY_FILE` to use another path. Pipe the key in, so the file is created by `<ORCH_USER>` with mode 600. A `chown` afterwards would not work, because the container runs with every capability dropped.
+3. **Give the orchestrator a copy.** It goes in the orchestrator's own home volume, by default `/home/<ORCH_USER>/.stumpnet/reply.key`. Set `STUMPNET_REPLY_KEY_FILE` to use another path (when set explicitly, a missing file fails closed with `ABORT: REPLY_KEY_MISSING`). Pipe the key in, so the file is created by `<ORCH_USER>` with mode 600. A `chown` afterwards would not work, because the container runs with every capability dropped.
 
    Linux or macOS host:
    ```bash
    docker exec -i <ORCH_CONTAINER> sh -c 'umask 077; mkdir -p ~/.stumpnet && cat > ~/.stumpnet/reply.key' < "<HOST_MAILBOX_ROOT>/REPLY_KEY"
    ```
-   Windows PowerShell host:
+   Windows PowerShell host (adjust source path if stored in the worker container):
    ```powershell
    Get-Content "<HOST_MAILBOX_ROOT>\REPLY_KEY" | docker exec -i <ORCH_CONTAINER> sh -c 'umask 077; mkdir -p ~/.stumpnet && cat > ~/.stumpnet/reply.key'
    ```

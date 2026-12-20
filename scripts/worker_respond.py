@@ -20,9 +20,11 @@ The agent still owns the decision and the human-approval gates; this script
 only enforces the file contract, the daily cap and the loop rules.
 
 Settings (environment): MAILBOX_ROOT (default: this script's directory),
-DAILY_CAP (default 10), WORKER_AGENT (default "worker").
+DAILY_CAP (default 10), WORKER_AGENT (default "worker"),
+STUMPNET_WORKER_REPLY_KEY_FILE (optional path to signing key; defaults to
+<MAILBOX_ROOT>/REPLY_KEY when unset).
 
-Opt-in signed replies: if <MAILBOX_ROOT>/REPLY_KEY exists (64 hex characters,
+Opt-in signed replies: if the signing key file exists (64 hex characters,
 mode 600), every reply gets a sidecar <reply>.sig holding
 "hmac-sha256:<hex>" over the reply file's exact bytes. See docs/signing.md.
 """
@@ -40,7 +42,12 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.environ.get("MAILBOX_ROOT") or HERE
-DAILY_CAP = int(os.environ.get("DAILY_CAP", "10"))
+try:
+    DAILY_CAP = int(os.environ.get("DAILY_CAP", "10"))
+except ValueError:
+    raise SystemExit("DAILY_CAP must be a positive integer")
+if DAILY_CAP < 1:
+    raise SystemExit("DAILY_CAP must be a positive integer")
 WORKER_AGENT = os.environ.get("WORKER_AGENT", "worker")
 
 NAME_RE = re.compile(r"^([0-9]{8}T[0-9]{6}Z)_([A-Za-z0-9_-]{3,40})\.json$")
@@ -80,30 +87,82 @@ def audit(event: str, **fields) -> None:
         fh.write(json.dumps(entry, sort_keys=True) + "\n")
 
 
+def _open_readonly_regular(path: str):
+    """Open a regular file without following symlinks, or return None if absent."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise SystemExit(f"{os.path.basename(path)} cannot be opened safely (symlink?); refusing to proceed")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SystemExit(f"{os.path.basename(path)} is not a regular file; refusing to proceed")
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "r", encoding="utf-8")
+
+
+def _iter_audit():
+    fh = _open_readonly_regular(os.path.join(ROOT, "audit.jsonl"))
+    if fh is None:
+        return
+    with fh:
+        for line in fh:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(e, dict):
+                yield e
+
+
 def _valid_reads_today() -> set:
     """File names with a valid request_read event in the current UTC day."""
     today = now_utc().strftime("%Y-%m-%d")
     names = set()
-    try:
-        with open(os.path.join(ROOT, "audit.jsonl"), encoding="utf-8") as fh:
-            for line in fh:
-                try:
-                    e = json.loads(line)
-                except ValueError:
-                    continue
-                if e.get("event") == "request_read" and e.get("status") == "valid" and str(e.get("ts", "")).startswith(today):
-                    names.add(e.get("file"))
-    except FileNotFoundError:
-        pass
+    for e in _iter_audit():
+        if e.get("event") == "request_read" and e.get("status") == "valid" and str(e.get("ts", "")).startswith(today):
+            names.add(e.get("file"))
     return names
 
 
-def seen(name: str) -> bool:
+def _active_loop_progress(loop_id: str) -> tuple:
+    """Return (last_replied_hop, reply_count) for the currently active LOOP_ON."""
+    loop_on = os.path.join(ROOT, "LOOP_ON")
     try:
-        with open(os.path.join(ROOT, "seen.txt"), encoding="utf-8") as fh:
-            return any(line.rstrip("\n") == name for line in fh)
-    except FileNotFoundError:
+        made = dt.datetime.fromtimestamp(int(os.path.getmtime(loop_on)), dt.timezone.utc)
+    except OSError:
+        return (0, 0)
+    last_hop = 0
+    replied = 0
+    for e in _iter_audit():
+        if e.get("loop_id") != loop_id:
+            continue
+        ev = e.get("event")
+        if ev in ("loop_on", "loop_off"):
+            last_hop = 0
+            replied = 0
+            continue
+        if ev == "reply_written" and type(e.get("hop")) is int:
+            try:
+                ts = dt.datetime.fromisoformat(str(e.get("ts", "")).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if ts.tzinfo is not None and ts >= made:
+                replied += 1
+                if e["hop"] > last_hop:
+                    last_hop = e["hop"]
+    return (last_hop, replied)
+
+
+def seen(name: str) -> bool:
+    fh = _open_readonly_regular(os.path.join(ROOT, "seen.txt"))
+    if fh is None:
         return False
+    with fh:
+        return any(line.rstrip("\n") == name for line in fh)
 
 
 def read_request_file(name: str) -> dict:
@@ -180,6 +239,9 @@ def loop_mode(req: dict, ls) -> dict:
         return {"mode": "one-shot", "loop_note": "loop_id does not match LOOP_ON; answering one-shot"}
     if req["hop"] > state["max_hops"]:
         return {"mode": "refuse", "reason": "hop_over_max_hops"}
+    last_hop, replied = _active_loop_progress(req["loop_id"])
+    if replied >= state["max_hops"] or req["hop"] != last_hop + 1:
+        return {"mode": "refuse", "reason": "hop_out_of_order"}
     final = req["done"] or req["hop"] >= state["max_hops"]
     return {"mode": "loop", "loop": {"loop_id": req["loop_id"], "hop": req["hop"], "max_hops": state["max_hops"], "final": final}}
 
@@ -213,14 +275,18 @@ def assess(name: str, ls, log: bool) -> dict:
 
 
 def reply_key():
-    """Opt-in signing: return the key bytes from <MAILBOX_ROOT>/REPLY_KEY, or None.
+    """Opt-in signing: return key bytes from STUMPNET_WORKER_REPLY_KEY_FILE or <MAILBOX_ROOT>/REPLY_KEY.
 
-    The file holds 64 hex characters (32 random bytes). If it exists but is a
-    symlink, not a regular file, readable by group or others, or malformed,
-    refuse to reply rather than silently send unsigned replies.
+    The file holds 64 hex characters (32 random bytes). If STUMPNET_WORKER_REPLY_KEY_FILE
+    is explicitly set and missing, or if the key file exists but is a symlink, not a
+    regular file, readable by group or others, or malformed, refuse to reply rather
+    than silently sending unsigned replies.
     """
-    path = os.path.join(ROOT, "REPLY_KEY")
+    explicit = os.environ.get("STUMPNET_WORKER_REPLY_KEY_FILE", "")
+    path = explicit or os.path.join(ROOT, "REPLY_KEY")
     if not os.path.lexists(path):
+        if explicit:
+            raise SystemExit("STUMPNET_WORKER_REPLY_KEY_FILE is set but does not exist; refusing to reply")
         return None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -255,11 +321,10 @@ def _atomic_write(directory: str, final_name: str, data: bytes) -> None:
         raise
 
 
-def write_reply(name: str, reply: dict) -> str:
+def write_reply(name: str, reply: dict, key=None) -> str:
     outbox = os.path.join(ROOT, "outbox")
     out_name = f"{now_utc().strftime('%Y%m%dT%H%M%SZ')}_{reply['req_id']}.reply.json"
     data = (json.dumps(reply, indent=2) + "\n").encode("utf-8")
-    key = reply_key()
     if key is not None:
         # The stamp covers the exact reply bytes (which include req_id). It is
         # written first, so it is already there when the reply appears.
@@ -289,7 +354,7 @@ def cmd_reply(args, ls) -> int:
     if len(body.encode("utf-8")) > MAX_BODY:
         print("error: reply body is over 16384 bytes", file=sys.stderr)
         return 2
-    reply_key()  # a present but unusable REPLY_KEY stops here, before anything is written
+    key = reply_key()  # an unusable or explicitly missing key stops here, before anything is written
     m = NAME_RE.match(args.file)
     if not m:
         print("error: not a request file name", file=sys.stderr)
@@ -319,11 +384,12 @@ def cmd_reply(args, ls) -> int:
         body = body or f"Request not processed: {result['reason']}."
     reply["body"] = body
 
-    out_name = write_reply(args.file, reply)
+    out_name = write_reply(args.file, reply, key=key)
     audit("reply_written", file=out_name, status=status, loop_id=reply.get("loop_id"),
           hop=reply.get("hop"), done=reply.get("done"), by=WORKER_AGENT,
           note=None if result["ok"] else result["reason"])
-    with open(os.path.join(ROOT, "seen.txt"), "a", encoding="utf-8") as fh:
+    sfd = os.open(os.path.join(ROOT, "seen.txt"), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(sfd, "a", encoding="utf-8") as fh:
         fh.write(args.file + "\n")
     if ends_loop:
         # Turning the loop off is always allowed; turning it on never is.

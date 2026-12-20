@@ -78,6 +78,32 @@ check "planted temp-name symlink left untouched" '[ "$(cat "$D/victim.txt")" = v
 OUT=$(HOP_TIMEOUT_S=2 H loop-001 2 true late-001 s b); RC=$?
 check "no reply: TIMEOUT after HOP_TIMEOUT_S (exit 8)" '[ $RC = 8 ] && grep -q "^TIMEOUT: No reply for late-001 after 2s" <<<"$OUT"'
 
+# Broken symlink STOP must still halt both hop script and watcher
+ln -s /nonexistent/stop-target "$D/inbox/STOP"
+OUT=$(H loop-001 1 false brk-001 s b); RC=$?
+check "broken symlink STOP blocks hop script (exit 2)" '[ $RC = 2 ] && [ "$OUT" = "ABORT: STOP_IN_INBOX" ]'
+OUT=$(timeout 5 bash "$D/worker_inbox_check.sh"); RC=$?
+check "broken symlink STOP halts watcher (exit 0)" '[ $RC = 0 ] && [ "$OUT" = "STOP present in inbox" ]'
+rm -f "$D/inbox/STOP"
+
+# Explicit missing STUMPNET_REPLY_KEY_FILE must fail closed
+OUT=$(STUMPNET_REPLY_KEY_FILE="$D/no-such.key" H loop-001 1 false miss-001 s b); RC=$?
+check "explicit missing key file fails closed (exit 1)" '[ $RC = 1 ] && [ "$OUT" = "ABORT: REPLY_KEY_MISSING" ]'
+
+# Unsigned reply with mismatched req_id inside JSON is ignored
+( sleep 0.5; printf '{"req_id":"other-id","status":"ok","body":"wrong"}' > "$D/outbox/$(date -u +%Y%m%dT%H%M%SZ)_badreq-001.reply.json" ) &
+OUT=$(HOP_TIMEOUT_S=2 H loop-001 1 false badreq-001 s b); RC=$?
+wait
+check "unsigned reply with wrong req_id is ignored (exit 8)" '[ $RC = 8 ] && ! grep -q "\"wrong\"" <<<"$OUT"'
+
+# Malformed LOOP_STATUS.json and empty expires_at fail closed cleanly
+printf 'not json' > "$D/outbox/LOOP_STATUS.json"
+OUT=$(H loop-001 1 false mal-001 s b); RC=$?
+check "malformed LOOP_STATUS.json fails closed (exit 4)" '[ $RC = 4 ] && [ "$OUT" = "ABORT: LOOP_NOT_ON" ]'
+printf '{"on": true, "loop_id": "loop-001", "max_hops": 2, "expires_at": ""}' > "$D/outbox/LOOP_STATUS.json"
+OUT=$(H loop-001 1 false exp-001 s b); RC=$?
+check "empty expires_at fails closed (exit 5)" '[ $RC = 5 ] && [ "$OUT" = "ABORT: LOOP_EXPIRED" ]'
+
 rm -rf "$D"
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

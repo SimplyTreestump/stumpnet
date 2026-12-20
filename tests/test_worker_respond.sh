@@ -93,5 +93,25 @@ W reply 20260101T080501Z_hop-005.json --status needs_human_approval --body "need
 check "a non-ok status ends the loop" '[ "$(jq -r .done "$(reply_of hop-005)")" = true ] && [ ! -e "$D/LOOP_ON" ]'
 rm -rf "$D"
 
+# 5. Strict hop progression (prevents max_hops bypass by repeating hop 1)
+new_box; loop_on 2
+req 20260101T080500Z_ord-001.json ord-001 '{"loop_id":"loop-001","hop":2,"done":false}'
+check "skipping hop 1 refused as hop_out_of_order" '[ "$(W read 20260101T080500Z_ord-001.json | jq -r .reason)" = hop_out_of_order ]'
+req 20260101T080501Z_ord-002.json ord-002 '{"loop_id":"loop-001","hop":1,"done":false}'
+W reply 20260101T080501Z_ord-002.json --status ok --body one >/dev/null
+req 20260101T080502Z_ord-003.json ord-003 '{"loop_id":"loop-001","hop":1,"done":false}'
+check "repeating hop 1 after hop 1 replied refused as hop_out_of_order" '[ "$(W read 20260101T080502Z_ord-003.json | jq -r .reason)" = hop_out_of_order ]'
+rm -rf "$D"
+
+# 6. Explicit STUMPNET_WORKER_REPLY_KEY_FILE override (for Windows bind-mount setups)
+new_box
+req 20260101T080500Z_wkey-001.json wkey-001
+STUMPNET_WORKER_REPLY_KEY_FILE="$D/missing.key" W reply 20260101T080500Z_wkey-001.json --status ok --body x >/dev/null 2>&1; rc=$?
+check "missing explicit STUMPNET_WORKER_REPLY_KEY_FILE fails closed" '[ "$rc" -ne 0 ] && [ -z "$(find "$D/outbox" -name "*.reply.json")" ]'
+extkey=$(mktemp); openssl rand -hex 32 > "$extkey"; chmod 600 "$extkey"
+STUMPNET_WORKER_REPLY_KEY_FILE="$extkey" W reply 20260101T080500Z_wkey-001.json --status ok --body signed >/dev/null
+check "external STUMPNET_WORKER_REPLY_KEY_FILE signs reply" 'grep -Eq "^hmac-sha256:[0-9a-f]{64}$" "$(reply_of wkey-001).sig"'
+rm -rf "$D" "$extkey"
+
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]
