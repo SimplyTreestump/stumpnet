@@ -46,7 +46,10 @@ compgen -G "$INBOX/*_${REQ_ID}.json" >/dev/null && { echo "ABORT: REQ_ID_EXISTS"
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 ISO=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 SEND_EPOCH=$(date -u +%s)
-TMP_FILE="$INBOX/.tmp_${REQ_ID}"
+# Create the temp file exclusively (a symlink planted in inbox/ cannot redirect the
+# write) and keep it readable by the worker, which runs as another user.
+TMP_FILE=$(mktemp "$INBOX/.tmp_${REQ_ID}.XXXXXX")
+chmod 644 "$TMP_FILE"
 FINAL_FILE="$INBOX/${TS}_${REQ_ID}.json"
 
 jq -n \

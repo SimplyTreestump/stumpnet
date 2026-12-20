@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import os
 import re
+import stat
 import tempfile
 
 # Mailbox root: $MAILBOX_ROOT if set, otherwise the directory this script lives in
@@ -61,9 +62,16 @@ payload = json.dumps(
     },
     indent=2,
 )
+# Read the current mirror without following a symlink or blocking on a FIFO a
+# synced-folder writer may have planted, and read at most 64 KiB.
+existing = None
 try:
-    with open(mirror, "r", encoding="utf-8") as fh:
-        existing = fh.read()
+    rfd = os.open(mirror, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if stat.S_ISREG(os.fstat(rfd).st_mode):
+            existing = os.read(rfd, 65536).decode("utf-8", "replace")
+    finally:
+        os.close(rfd)
 except OSError:
     existing = None
 

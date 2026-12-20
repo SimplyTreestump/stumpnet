@@ -58,5 +58,13 @@ else
   fail=$((fail+1)); echo "FAIL planted symlinks"
 fi
 rm -rf "$d"
+# A FIFO planted at the mirror path must not hang the validator.
+d=$(mktemp -d); mkdir -p "$d/inbox" "$d/outbox"; mkfifo "$d/outbox/LOOP_STATUS.json"
+if timeout 10 env MAILBOX_ROOT="$d" python3 -I "$S" >/dev/null 2>&1 && [ -f "$d/outbox/LOOP_STATUS.json" ] && [ ! -p "$d/outbox/LOOP_STATUS.json" ]; then
+  pass=$((pass+1)); echo "PASS planted FIFO                 -> no hang, replaced by a regular mirror file"
+else
+  fail=$((fail+1)); echo "FAIL planted FIFO"
+fi
+rm -rf "$d"
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

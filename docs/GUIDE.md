@@ -295,6 +295,7 @@ import datetime as dt
 import json
 import os
 import re
+import stat
 import tempfile
 
 MAILBOX_ROOT = os.environ.get("MAILBOX_ROOT", "<WORKER_MAILBOX_ROOT>")
@@ -348,9 +349,16 @@ payload = json.dumps(
     },
     indent=2,
 )
+# Read the current mirror without following a symlink or blocking on a FIFO a
+# synced-folder writer may have planted, and read at most 64 KiB.
+existing = None
 try:
-    with open(mirror, "r", encoding="utf-8") as fh:
-        existing = fh.read()
+    rfd = os.open(mirror, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if stat.S_ISREG(os.fstat(rfd).st_mode):
+            existing = os.read(rfd, 65536).decode("utf-8", "replace")
+    finally:
+        os.close(rfd)
 except OSError:
     existing = None
 
@@ -662,7 +670,10 @@ compgen -G "$INBOX/*_${REQ_ID}.json" >/dev/null && { echo "ABORT: REQ_ID_EXISTS"
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 ISO=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 SEND_EPOCH=$(date -u +%s)
-TMP_FILE="$INBOX/.tmp_${REQ_ID}"
+# Create the temp file exclusively (a symlink planted in inbox/ cannot redirect the
+# write) and keep it readable by the worker, which runs as another user.
+TMP_FILE=$(mktemp "$INBOX/.tmp_${REQ_ID}.XXXXXX")
+chmod 644 "$TMP_FILE"
 FINAL_FILE="$INBOX/${TS}_${REQ_ID}.json"
 
 jq -n \
@@ -734,11 +745,11 @@ echo "$OUTBOX_LIST" | jq -e '.[] | select(.name == "STOP")' >/dev/null && { echo
 
 STATUS_ID=$(echo "$OUTBOX_LIST" | jq -r '.[] | select(.name == "LOOP_STATUS.json") | .id' | head -n 1)
 [ -n "$STATUS_ID" ] || { echo "ABORT: LOOP_STATUS_MISSING"; exit 3; }
-gdrive readonly download "$STATUS_ID" --out $TMP_DIR/loop_status.json >/dev/null
-IS_ON=$(jq -r '.on' $TMP_DIR/loop_status.json)
-CUR_LOOP=$(jq -r '.loop_id // ""' $TMP_DIR/loop_status.json)
-EXP=$(jq -r '.expires_at // ""' $TMP_DIR/loop_status.json)
-rm -f $TMP_DIR/loop_status.json
+gdrive readonly download "$STATUS_ID" --out "$TMP_DIR/loop_status.json" >/dev/null
+IS_ON=$(jq -r '.on' "$TMP_DIR/loop_status.json")
+CUR_LOOP=$(jq -r '.loop_id // ""' "$TMP_DIR/loop_status.json")
+EXP=$(jq -r '.expires_at // ""' "$TMP_DIR/loop_status.json")
+rm -f "$TMP_DIR/loop_status.json"
 [ "$IS_ON" = "true" ] && [ "$CUR_LOOP" = "$LOOP_ID" ] || { echo "ABORT: LOOP_NOT_ON"; exit 4; }
 [ "$(date -u +%s)" -lt "$(date -u -d "$EXP" +%s)" ] || { echo "ABORT: LOOP_EXPIRED"; exit 5; }
 

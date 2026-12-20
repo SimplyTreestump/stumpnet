@@ -35,12 +35,12 @@ echo "$OUTBOX_LIST" | jq -e '.[] | select(.name == "STOP")' >/dev/null && { echo
 
 STATUS_ID=$(echo "$OUTBOX_LIST" | jq -r '.[] | select(.name == "LOOP_STATUS.json") | .id' | head -n 1)
 [ -n "$STATUS_ID" ] || { echo "ABORT: LOOP_STATUS_MISSING"; exit 3; }
-gdrive readonly download "$STATUS_ID" --out $TMP_DIR/loop_status.json >/dev/null
-IS_ON=$(jq -r '.on' $TMP_DIR/loop_status.json)
-CUR_LOOP=$(jq -r '.loop_id // ""' $TMP_DIR/loop_status.json)
-EXP=$(jq -r '.expires_at // ""' $TMP_DIR/loop_status.json)
-MAX_HOPS=$(jq -r '.max_hops // ""' $TMP_DIR/loop_status.json)
-rm -f $TMP_DIR/loop_status.json
+gdrive readonly download "$STATUS_ID" --out "$TMP_DIR/loop_status.json" >/dev/null
+IS_ON=$(jq -r '.on' "$TMP_DIR/loop_status.json")
+CUR_LOOP=$(jq -r '.loop_id // ""' "$TMP_DIR/loop_status.json")
+EXP=$(jq -r '.expires_at // ""' "$TMP_DIR/loop_status.json")
+MAX_HOPS=$(jq -r '.max_hops // ""' "$TMP_DIR/loop_status.json")
+rm -f "$TMP_DIR/loop_status.json"
 [ "$IS_ON" = "true" ] && [ "$CUR_LOOP" = "$LOOP_ID" ] || { echo "ABORT: LOOP_NOT_ON"; exit 4; }
 [ "$(date -u +%s)" -lt "$(date -u -d "$EXP" +%s)" ] || { echo "ABORT: LOOP_EXPIRED"; exit 5; }
 

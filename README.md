@@ -104,17 +104,18 @@ bash /home/<ORCH_USER>/orch_hop_local.sh loop-001 1 false req-001 "Short title" 
 On Linux with `python3`, `jq` and GNU coreutils:
 
 ```bash
-bash tests/test_loop_state.sh    # 17 fail-closed, valid and planted-symlink cases for loop_state.py
-bash tests/test_e2e_local.sh     # watcher + validator + local hop script on a scratch mailbox (about 50 s)
+bash tests/test_loop_state.sh    # 18 cases for loop_state.py: fail-closed, valid, planted symlink, planted FIFO
+bash tests/test_e2e_local.sh     # watcher + validator + local hop script on a scratch mailbox (about 70 s)
 ```
 
-`test_loop_state.sh` covers: missing file, valid toggle, UTF-8 BOM, `enabled` false or a string, `max_hops` of 0, 7 or `true`, expired, TTL over 60 minutes, naive timestamp, bad `loop_id`, non-JSON, a JSON list, a symlink, a topic over 200 characters, and symlinks planted in `outbox/` to redirect the mirror write. `test_e2e_local.sh` covers the hop script's abort paths (usage, hop over `max_hops`, loop not on, bad `done` flag, bad `req_id`, long subject, large body, `STOP`, duplicate `req_id`), the watcher's `STOP` exit and size filter, a full request and reply, and the size boundary (a 16385-byte request is refused, a 16384-byte one goes through and is answered).
+`test_loop_state.sh` covers: missing file, valid toggle, UTF-8 BOM, `enabled` false or a string, `max_hops` of 0, 7 or `true`, expired, TTL over 60 minutes, naive timestamp, bad `loop_id`, non-JSON, a JSON list, a symlink, a topic over 200 characters, symlinks planted in `outbox/` to redirect the mirror write, and a FIFO planted at the mirror path. `test_e2e_local.sh` covers the hop script's abort paths (usage, hop over `max_hops`, loop not on, bad `done` flag, bad `req_id`, long subject, large body, `STOP`, duplicate `req_id`), the watcher's `STOP` exit and size filter, a full request and reply, the size boundary (a 16385-byte request is refused, a 16384-byte one goes through and is answered), and a symlink planted in `inbox/` at the old temp-file name (left untouched; the request file is still readable, mode 644).
 
 ## Known limits
 
 - **Request size:** the watcher reads request files of 16384 bytes or less. The hop scripts check both the body (16 KB) and the finished file, and refuse a request whose file would be larger (`ABORT: REQUEST_FILE_TOO_LARGE`). An orchestrator that writes requests without these scripts has to keep the whole file within 16384 bytes too.
 - **Linux only:** the scripts use GNU `find -printf`, `date -d` and `stat -c`. Run them inside Linux containers as the guide describes.
 - **Cloud hop script:** `orch_hop_gdrive.sh` calls `gdrive readonly ls|download` and `gdrive mutate upload|rename` with `--json` output. These are the orchestrator's own Google Drive tooling (Antigravity's, in the setup this was written for), not a standalone Drive CLI. With another orchestrator, swap in the equivalent calls from its Google Drive connector. This script has not been tested end to end.
+- **Synced folders can be forged.** With cloud sync on, whoever can write the synced `outbox/` can also fake replies or `LOOP_STATUS.json`, which only the orchestrator reads. These are advisory: the worker enforces the root `LOOP_ON`, and `audit.jsonl` is the record of what really happened. Keep the synced folders unshared.
 - **The watcher only wakes the worker.** Schema checks, the daily cap, `seen.txt` updates, audit logging and approval gates are the worker agent's job, as set out in `PROTOCOL.md`.
 
 ## Changes from the guide
@@ -127,6 +128,8 @@ bash tests/test_e2e_local.sh     # watcher + validator + local hop script on a s
 - Both hop scripts also refuse a `HOP` greater than the `max_hops` in `LOOP_STATUS.json` (`ABORT: HOP_OVER_MAX_HOPS`). In the guide this limit is enforced by the worker and the orchestrator's rules only.
 - Both hop scripts check the finished request file and refuse one over 16384 bytes (`ABORT: REQUEST_FILE_TOO_LARGE`). Before this, a request with a full 16 KB body could come out larger than the watcher reads, and the watcher skipped it without a word, so the hop script timed out after 300 s. The same check is in the guide's copies of the scripts.
 - `loop_state.py` writes the `LOOP_STATUS.json` mirror through a new randomly named temp file (`tempfile.mkstemp`) instead of a fixed `LOOP_STATUS.json.tmp`. Because cloud sync can write to `outbox/`, a symlink planted at the fixed name could make the worker overwrite another file it can write, such as `audit.jsonl`. The mirror is still replaced atomically and stays readable (mode 644).
+- `loop_state.py` also reads the current mirror without following a symlink (`O_NOFOLLOW`), skips anything that is not a regular file, and reads at most 64 KiB, so a FIFO or huge file planted there cannot hang or stall the watcher.
+- `orch_hop_local.sh` creates its temp file in `inbox/` with `mktemp` (`.tmp_<req_id>.XXXXXX`, created exclusively) and sets it to mode 644, so a symlink planted at the fixed `.tmp_<req_id>` name cannot redirect the write and the worker can still read the request.
 - `orch_hop_gdrive.sh` keeps its temporary files in a private directory from `mktemp -d`, removed on exit, instead of fixed names in the shared `/tmp`.
 - The guide's copies of both scripts carry the same two fixes.
 - `--argjson done` is written `--argjson "done"` so ShellCheck does not misread it as the `done` keyword. Behavior is the same.

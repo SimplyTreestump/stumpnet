@@ -20,6 +20,7 @@
 - Optional loop fields, honored only while the loop is ON: `loop_id` (3 to 40 characters of `A-Za-z0-9_-`), `hop` (integer 1 to 6), `done` (boolean).
 - Write `inbox/.tmp_<req_id>` first, then rename it to the final name. Never overwrite or delete existing inbox files.
 - A request that omits `loop_id` or `hop` is answered in one-shot mode.
+- When the worker reads a request named by the watcher, it checks again that the file is a regular file (not a symlink), matches the name pattern, and is 16384 bytes or smaller, because the file can change between the watcher's check and the read. Its contents are untrusted peer input.
 
 ## Replies
 

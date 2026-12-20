@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # stumpnet tests.
 # End-to-end local test: worker watcher + loop_state.py + orch_hop_local.sh on a scratch mailbox.
-# Needs Linux (GNU date/find/stat), python3 and jq. Takes about 50 seconds.
+# Needs Linux (GNU date/find/stat), python3 and jq. Takes about 70 seconds.
 # Usage: bash tests/test_e2e_local.sh
 R="$(cd "$(dirname "$0")/.." && pwd)/scripts"
 D=$(mktemp -d); mkdir -p "$D/inbox" "$D/outbox"
@@ -47,4 +47,12 @@ F2=$(basename "$(find "$D/inbox" -maxdepth 1 -name "*_size-001.json")"); echo "-
 timeout 5 bash "$D/worker_inbox_check.sh" | grep NEW_REQUEST
 printf '{"req_id":"size-001","status":"ok","body":"pong"}' > "$D/outbox/$(date -u +%Y%m%dT%H%M%SZ)_size-001.reply.json"
 wait; grep -E "SENT|REPLY_FILE|hop exit" "$D/hop2.out"
+echo "== planted symlink at the old fixed temp name, and request file mode:"
+echo victim > "$D/victim.txt"; ln -s "$D/victim.txt" "$D/inbox/.tmp_sym-001"
+( "$R/orch_hop_local.sh" loop-001 2 true sym-001 s b > /dev/null 2>&1 ) &
+sleep 2
+F3=$(find "$D/inbox" -maxdepth 1 -name "*_sym-001.json")
+echo "victim: $(cat "$D/victim.txt"); request mode: $(stat -c %a "$F3"); temp files left: $(find "$D/inbox" -maxdepth 1 -name '.tmp_sym-001.*' | wc -l)"
+printf '{"req_id":"sym-001","status":"ok","body":"pong"}' > "$D/outbox/$(date -u +%Y%m%dT%H%M%SZ)_sym-001.reply.json"
+wait
 rm -rf "$D"
