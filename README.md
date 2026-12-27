@@ -15,7 +15,8 @@ No Docker and no AI agents needed, just Linux (or WSL) with `python3` and `jq`:
 ```bash
 git clone https://github.com/SimplyTreestump/stumpnet && cd stumpnet
 bash demo/run_demo.sh            # a 2-hop supervised loop on a scratch mailbox
-bash demo/run_demo.sh --signed   # the same with signed replies (needs openssl)
+bash demo/run_demo.sh --ed25519  # the same with Ed25519 signed replies + require-signed (needs openssl)
+bash demo/run_demo.sh --signed   # the same with legacy HMAC-SHA256 signed replies (needs openssl)
 ```
 
 The demo turns the loop on, sends two requests with the orchestrator hop script, wakes the worker with the watcher, answers with the reference worker script (standing in for the worker agent), and shows the loop turning itself off and the audit log. For the real two-agent setup, follow [docs/GUIDE.md](docs/GUIDE.md).
@@ -25,18 +26,19 @@ The demo turns the loop on, sends two requests with the orchestrator hop script,
 | Path | What it is |
 | --- | --- |
 | [docs/GUIDE.md](docs/GUIDE.md) | The full setup and operations guide (Steps 1 to 11). Start here for a real setup. |
-| [docs/signing.md](docs/signing.md) | Optional signed replies: how they work, key creation and permissions, turning them on and off. |
+| [docs/signing.md](docs/signing.md) | Signed replies: asymmetric Ed25519 (recommended), legacy HMAC-SHA256, and fail-closed `STUMPNET_REQUIRE_SIGNED=1`. |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Symptoms, causes and fixes for setup, the scripts and signed replies. |
 | [demo/run_demo.sh](demo/run_demo.sh) | One-command local demo. |
 | [scripts/loop_state.py](scripts/loop_state.py) | Fail-closed validator for the root `LOOP_ON` toggle; writes the advisory `outbox/LOOP_STATUS.json` mirror. |
 | [scripts/worker_inbox_check.sh](scripts/worker_inbox_check.sh) | Worker-side shell watcher. Sleeps without using LLM tokens and exits when a new valid request or `STOP` appears. |
 | [scripts/worker_respond.py](scripts/worker_respond.py) | Reference worker script: checks a request, then writes its reply, `audit.jsonl` lines and `seen.txt`, enforces the daily cap and loop rules, and signs replies when a key is set. The worker agent only decides the status and writes the reply text. |
-| [scripts/orch_hop_local.sh](scripts/orch_hop_local.sh) | Orchestrator-side bounded hop for the local container: validates, writes one request atomically, waits up to 300 s for the reply. Needs `jq` (and `openssl` for signed replies). |
+| [scripts/orch_hop_local.sh](scripts/orch_hop_local.sh) | Orchestrator-side bounded hop for the local container: validates, writes one request atomically, waits up to 300 s for the reply. Needs `jq` (and `openssl` + `base64` for Ed25519 signed replies). |
 | [scripts/orch_hop_gdrive.sh](scripts/orch_hop_gdrive.sh) | Same hop for a cloud orchestrator working through synced Drive folders, using the orchestrator's own Google Drive tooling. See [Known limits](#known-limits). |
 | [templates/](templates) | `PROTOCOL.md` for the mailbox root, `GEMINI.md` standing rules (Step 4c), the bootstrap prompt (Step 8b), and example toggle, mirror, request and reply files. |
+| [examples/hardening/](examples/hardening/README.md) | Optional Layer A/B/C hardening templates: execution guard hook, managed settings, Squid egress allowlist config, and container resource limits. |
 | [tests/](tests) | Test scripts; `bash tests/run_all.sh` runs them all. |
 | [.github/](.github) | The test workflow that runs on every push, and the Dependabot configuration that keeps its one Action up to date. |
-| [SECURITY.md](SECURITY.md) | Supported versions, how to report a vulnerability privately, and scope. |
+| [SECURITY.md](SECURITY.md) | Supported versions, security model, deployment policy, how to report a vulnerability privately, and scope. |
 
 ## Architecture
 
@@ -105,11 +107,15 @@ All settings are environment variables with defaults that match the guide:
 | `loop_state.py`, `worker_inbox_check.sh`, `worker_respond.py` | `MAILBOX_ROOT` | The directory the script is in (the guide places them at the mailbox root) |
 | `worker_inbox_check.sh` | `WATCH_ON_S`, `WATCH_OFF_S` | `15`, `60` (seconds between checks with the loop on or off) |
 | `worker_respond.py` | `DAILY_CAP`, `WORKER_AGENT` | `10`, `worker` |
-| `worker_respond.py` | `STUMPNET_WORKER_REPLY_KEY_FILE` | `<MAILBOX_ROOT>/REPLY_KEY` (off when absent unless explicitly set, which fails closed) |
+| `worker_respond.py` | `STUMPNET_AUDIT_LOG` | `<MAILBOX_ROOT>/audit.jsonl` (point outside the writable mailbox root where possible) |
+| `worker_respond.py` | `STUMPNET_WORKER_SIGNING_KEY_FILE` | `<MAILBOX_ROOT>/REPLY_SIGNING_KEY.pem` (Ed25519 private key, recommended; off when absent unless explicitly set or `STUMPNET_REQUIRE_SIGNED=1`) |
+| `worker_respond.py` | `STUMPNET_WORKER_REPLY_KEY_FILE` | `<MAILBOX_ROOT>/REPLY_KEY` (legacy HMAC-SHA256; cannot be combined with Ed25519) |
+| `worker_respond.py`, both hop scripts | `STUMPNET_REQUIRE_SIGNED` | `0` (set to `1` to fail closed without a signing key) |
 | `orch_hop_local.sh` | `MAILBOX_INBOX`, `MAILBOX_OUTBOX` | `/mailbox/inbox`, `/mailbox/outbox` (the container paths from Step 3) |
 | both hop scripts | `ORCH_AGENT` | `orchestrator` |
 | both hop scripts | `HOP_POLL_S`, `HOP_TIMEOUT_S` | `20`, `300` (the timeout cannot be raised above 300) |
-| both hop scripts | `STUMPNET_REPLY_KEY_FILE` | `~/.stumpnet/reply.key` (off when absent unless explicitly set, which fails closed) |
+| both hop scripts | `STUMPNET_REPLY_PUBKEY_FILE` | `~/.stumpnet/reply.pub.pem` (Ed25519 public key, recommended; non-group/world-writable) |
+| both hop scripts | `STUMPNET_REPLY_KEY_FILE` | `~/.stumpnet/reply.key` (legacy HMAC-SHA256; cannot be combined with Ed25519) |
 | `orch_hop_gdrive.sh` | `INBOX_DRIVE_FOLDER_ID`, `OUTBOX_DRIVE_FOLDER_ID` | Required, no default |
 
 Both hop scripts take six arguments: `LOOP_ID HOP DONE_FLAG REQ_ID SUBJECT BODY`. For example:
@@ -128,22 +134,24 @@ python3 -I worker_respond.py reply <file> --status ok --body "Reply text"
 
 ## Testing
 
-On Linux with `python3`, `jq`, `openssl` and GNU coreutils, `bash tests/run_all.sh` runs everything (about a minute). The same tests, ShellCheck and both demo runs run on every push in GitHub Actions.
+On Linux with `python3`, `jq`, `openssl` and GNU coreutils, `bash tests/run_all.sh` runs everything (about a minute). The same tests, ShellCheck and all three demo runs run on every push in GitHub Actions.
 
 | Test | Checks |
 | --- | --- |
-| `test_loop_state.sh` (18) | Every fail-closed case for `LOOP_ON` (missing, BOM, disabled, bad `max_hops`, expired, TTL over 60 minutes, naive time, bad `loop_id`, not JSON, symlink, long topic), a valid toggle, and symlinks or a FIFO planted in `outbox/` against the mirror. |
-| `test_worker_respond.sh` (26) | Reply contract and bookkeeping, refusals (wrong `req_id`, BOM, oversize, symlink, bad name, bad hop), no second reply, `STOP`, the daily cap, strict hop progression (`hop_out_of_order`), explicit `STUMPNET_WORKER_REPLY_KEY_FILE`, and a full loop that turns itself off. |
+| `test_loop_state.sh` (20) | Every fail-closed case for `LOOP_ON` (missing, BOM, disabled, bad `max_hops`, expired, TTL over 60 minutes, naive time, bad `loop_id`, not JSON, symlink, FIFO, oversize, long topic), a valid toggle, and symlinks or a FIFO planted in `outbox/` against the mirror. |
+| `test_worker_respond.sh` (29) | Reply contract and bookkeeping, refusals (wrong `req_id`, BOM, oversize, symlink, bad name, bad hop), no second reply, `STOP`, the daily cap, strict hop progression (`hop_out_of_order`), `STUMPNET_AUDIT_LOG`, `STUMPNET_REQUIRE_SIGNED=1`, explicit key overrides, and a full loop that turns itself off. |
 | `test_e2e_local.sh` (30) | Every refusal of the local hop script with its exit code (including broken-symlink `STOP`, malformed `LOOP_STATUS.json`, empty expiry, explicit missing key), the watcher, a full request and reply, unsigned `req_id` mismatch rejection, the 16384-byte size boundary, a planted temp-name symlink, and the timeout. |
-| `test_signing.sh` (10) | Signing off, a valid stamp, a tampered reply, a wrong key, a missing stamp, a forged reply next to the real one, a signed reply replayed for another request, and unsafe key files. |
-| `test_gdrive_hop.sh` (6) | `orch_hop_gdrive.sh` against a local stand-in for the Drive tooling: unsigned, signed, forged reply reporting (`IGNORED_UNVERIFIED_REPLY`), `STOP`, missing explicit key, and malformed `LOOP_STATUS.json`. |
+| `test_signing.sh` (21) | Signing off, HMAC-SHA256 suite (valid, tampered, wrong key, missing stamp, forged reply skipped, replayed reply rejected, unsafe key files), and Ed25519 suite (valid, tampered, wrong key, missing sig, HMAC rejected under Ed25519, forged reply skipped, `SIGNING_REQUIRED`, `AMBIGUOUS_SIGNING_CONFIG`, pubkey perms `0644`/`0666`). |
+| `test_gdrive_hop.sh` (8) | `orch_hop_gdrive.sh` against a local stand-in for the Drive tooling: unsigned, HMAC signed, Ed25519 signed, `SIGNING_REQUIRED`, forged reply reporting (`IGNORED_UNVERIFIED_REPLY`), `STOP`, missing explicit key, and malformed `LOOP_STATUS.json`. |
+| `test_hardening_guard.sh` (10) | Smoke tests for `examples/hardening/guard.example.py` (blocks `pkill`, `sudo`, `docker`, `git push`, piped downloads, sensitive key paths, writes outside `<WORK_DIR>`; asks for package installs; allows safe reads/writes). |
 
 ## Known limits
 
+- **Communication vs execution boundary:** stumpnet controls the mailbox protocol, not what an agent can execute with its OS permissions. Pair it with independent container limits, egress allowlisting, and execution guards ([`examples/hardening/`](examples/hardening/README.md)).
 - **Request size:** the watcher reads request files of 16384 bytes (16 KiB) or less. The hop scripts check both the body (16 KB, that is 16384 bytes) and the finished file, and refuse a request whose file would be larger (`ABORT: REQUEST_FILE_TOO_LARGE`). An orchestrator that writes requests without these scripts has to keep the whole file within 16384 bytes too.
 - **Linux only:** the scripts use GNU `find -printf`, `date -d` and `stat -c`. Run them inside Linux containers as the guide describes.
 - **Cloud hop script:** `orch_hop_gdrive.sh` calls `gdrive readonly ls|download` and `gdrive mutate upload|rename` with `--json` output. These are the orchestrator's own Google Drive tooling (Antigravity's, in the setup this was written for), not a standalone Drive CLI. With another orchestrator, swap in the equivalent calls from its Google Drive connector. Its tests use a local stand-in, so they check the script's logic, not real Drive behavior.
-- **Synced folders can be forged.** With cloud sync on, whoever can write the synced `outbox/` can fake replies or `LOOP_STATUS.json`, which only the orchestrator reads. [Signed replies](docs/signing.md) close this for replies read through the hop scripts. `LOOP_STATUS.json` stays advisory either way: the worker enforces the root `LOOP_ON`, and `audit.jsonl` is the record of what really happened. Keep the synced folders unshared.
+- **Synced folders can be forged.** With cloud sync on, whoever can write the synced `outbox/` can fake replies or `LOOP_STATUS.json`, which only the orchestrator reads. Avoid cloud sync initially where local isolation suffices; when enabled, use Ed25519 [signed replies](docs/signing.md) with `STUMPNET_REQUIRE_SIGNED=1` and a dedicated unshared cloud account. `LOOP_STATUS.json` stays advisory either way: the worker enforces the root `LOOP_ON`, and `audit.jsonl` is the record of what really happened.
 - **Approval gates stay with the agent.** `worker_respond.py` enforces the file contract, the daily cap and the loop rules, but deciding whether a request needs a human is the worker agent's job, as set out in `PROTOCOL.md`.
 
 ## Changes from the original guide

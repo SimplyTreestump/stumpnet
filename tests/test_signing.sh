@@ -90,5 +90,86 @@ new_box; key "$D/REPLY_KEY"; ln -s "$D/REPLY_KEY" "$D/orchhome/.stumpnet/reply.k
 check "orchestrator refuses a symlinked key file" '[ "$RC" = 1 ] && grep -q REPLY_KEY_NOT_A_REGULAR_FILE <<<"$OUT"'
 rm -rf "$D"
 
+# 9. Ed25519 asymmetric signing suite
+ed_keypair() { # priv_out pub_out
+  (umask 077; openssl genpkey -algorithm ED25519 -out "$1")
+  openssl pkey -in "$1" -pubout -out "$2"
+  chmod 644 "$2"
+}
+ed_hop() {
+  local req="$1" action="${2:-reply}"
+  (
+    for _ in $(seq 1 30); do
+      f=$(find "$D/inbox" -maxdepth 1 -name "*_${req}.json" -printf '%f\n' | head -n 1)
+      [ -n "$f" ] && break; sleep 0.2
+    done
+    case "$action" in
+      reply)  W reply "$f" --status ok --body pong >/dev/null 2>&1 ;;
+      tamper) W reply "$f" --status ok --body pong >/dev/null 2>&1
+              r=$(find "$D/outbox" -maxdepth 1 -name "*_${req}.reply.json" | head -n 1)
+              sed -i 's/pong/PWNED/' "$r" ;;
+      hmac)   local h; h=$(mktemp); openssl rand -hex 32 > "$h"; chmod 600 "$h"
+              STUMPNET_WORKER_REPLY_KEY_FILE="$h" W reply "$f" --status ok --body spoof >/dev/null 2>&1
+              rm -f "$h" ;;
+      none)   : ;;
+    esac
+  ) &
+  OUT=$(HOME="$D/orchhome" MAILBOX_INBOX="$D/inbox" MAILBOX_OUTBOX="$D/outbox" \
+        STUMPNET_REQUIRE_SIGNED=1 HOP_POLL_S=1 HOP_TIMEOUT_S=4 \
+        "$SCRIPTS/orch_hop_local.sh" loop-001 1 false "$req" s ping 2>&1); RC=$?
+  wait
+}
+
+new_box; ed_keypair "$D/REPLY_SIGNING_KEY.pem" "$D/orchhome/.stumpnet/reply.pub.pem"; ed_hop ed-001
+check "ed25519 valid (pubkey 0644): reply accepted and marked verified" '[ "$RC" = 0 ] && grep -q "signature verified" <<<"$OUT" && grep -q "\"pong\"" <<<"$OUT"'
+check "ed25519 stamp format is ed25519:<base64>" 'grep -Eq "^ed25519:[A-Za-z0-9+/=]{80,100}$" "$(find "$D/outbox" -name "*_ed-001.reply.json.sig")"'
+rm -rf "$D"
+
+new_box; ed_keypair "$D/REPLY_SIGNING_KEY.pem" "$D/orchhome/.stumpnet/reply.pub.pem"; ed_hop ed-002 tamper
+check "ed25519 tampered reply ignored, hop times out" '[ "$RC" = 8 ] && grep -q "IGNORED_UNVERIFIED_REPLY" <<<"$OUT" && ! grep -q PWNED <<<"$OUT"'
+rm -rf "$D"
+
+new_box; ed_keypair "$D/REPLY_SIGNING_KEY.pem" "$D/other.pub.pem"; ed_keypair "$D/other_priv.pem" "$D/orchhome/.stumpnet/reply.pub.pem"; ed_hop ed-003
+check "ed25519 wrong public key: reply ignored, hop times out" '[ "$RC" = 8 ] && grep -q "IGNORED_UNVERIFIED_REPLY" <<<"$OUT"'
+rm -rf "$D"
+
+new_box; ed_keypair "$D/other_priv.pem" "$D/orchhome/.stumpnet/reply.pub.pem"; ed_hop ed-004
+check "ed25519 missing signature: unsigned reply ignored, hop times out" '[ "$RC" = 8 ] && grep -q "IGNORED_UNVERIFIED_REPLY" <<<"$OUT"'
+rm -rf "$D"
+
+new_box; ed_keypair "$D/other_priv.pem" "$D/orchhome/.stumpnet/reply.pub.pem"; ed_hop ed-005 hmac
+check "ed25519 rejects HMAC-signed reply" '[ "$RC" = 8 ] && grep -q "IGNORED_UNVERIFIED_REPLY" <<<"$OUT" && ! grep -q spoof <<<"$OUT"'
+rm -rf "$D"
+
+new_box; ed_keypair "$D/REPLY_SIGNING_KEY.pem" "$D/orchhome/.stumpnet/reply.pub.pem"
+( sleep 0.5; printf '{"req_id":"ed-006","status":"ok","body":"forged"}' > "$D/outbox/29991231T235959Z_ed-006.reply.json" ) &
+ed_hop ed-006
+check "ed25519 forged newer reply skipped, real signed reply accepted" '[ "$RC" = 0 ] && grep -q "\"pong\"" <<<"$OUT" && ! grep -q "\"forged\"" <<<"$OUT"'
+rm -rf "$D"
+
+new_box
+OUT=$(HOME="$D/orchhome" MAILBOX_INBOX="$D/inbox" MAILBOX_OUTBOX="$D/outbox" STUMPNET_REQUIRE_SIGNED=1 \
+      "$SCRIPTS/orch_hop_local.sh" loop-001 1 false ed-007 s ping 2>&1); RC=$?
+check "orchestrator STUMPNET_REQUIRE_SIGNED=1 without key aborts" '[ "$RC" = 1 ] && [ "$OUT" = "ABORT: SIGNING_REQUIRED" ]'
+rm -rf "$D"
+
+new_box; ed_keypair "$D/other_priv.pem" "$D/orchhome/.stumpnet/reply.pub.pem"; key "$D/orchhome/.stumpnet/reply.key"
+OUT=$(HOME="$D/orchhome" MAILBOX_INBOX="$D/inbox" MAILBOX_OUTBOX="$D/outbox" \
+      "$SCRIPTS/orch_hop_local.sh" loop-001 1 false ed-008 s ping 2>&1); RC=$?
+check "orchestrator refuses ambiguous Ed25519 + HMAC config" '[ "$RC" = 1 ] && [ "$OUT" = "ABORT: AMBIGUOUS_SIGNING_CONFIG" ]'
+rm -rf "$D"
+
+new_box; ed_keypair "$D/other_priv.pem" "$D/orchhome/.stumpnet/reply.pub.pem"; chmod 666 "$D/orchhome/.stumpnet/reply.pub.pem"
+OUT=$(HOME="$D/orchhome" MAILBOX_INBOX="$D/inbox" MAILBOX_OUTBOX="$D/outbox" \
+      "$SCRIPTS/orch_hop_local.sh" loop-001 1 false ed-009 s ping 2>&1); RC=$?
+check "orchestrator refuses world-writable Ed25519 public key (0666)" '[ "$RC" = 1 ] && grep -q REPLY_PUBKEY_PERMISSIONS <<<"$OUT"'
+rm -rf "$D"
+
+new_box; ed_keypair "$D/REPLY_SIGNING_KEY.pem" "$D/pub.pem"; chmod 644 "$D/REPLY_SIGNING_KEY.pem"
+echo "x" > "$D/inbox/20260101T000000Z_edkey-001.json"
+OUT=$(W reply 20260101T000000Z_edkey-001.json --status ok --body x 2>&1); RC=$?
+check "worker refuses group/world-readable Ed25519 private key (0644)" '[ "$RC" != 0 ] && [ -z "$(find "$D/outbox" -name "*.reply.json")" ]'
+rm -rf "$D"
+
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]
