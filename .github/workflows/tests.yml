@@ -29,7 +29,7 @@ jobs:
       - name: Lint
         run: |
           shellcheck -S warning scripts/*.sh tests/*.sh demo/*.sh
-          python3 -m py_compile scripts/*.py tests/fake_gdrive/gdrive
+          python3 -m py_compile scripts/*.py tests/fake_gdrive/gdrive examples/hardening/guard.example.py
 
       - name: Tests
         run: bash tests/run_all.sh
@@ -38,3 +38,4 @@ jobs:
         run: |
           bash demo/run_demo.sh
           bash demo/run_demo.sh --signed
+          bash demo/run_demo.sh --ed25519

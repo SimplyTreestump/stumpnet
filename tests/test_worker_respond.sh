@@ -113,5 +113,19 @@ STUMPNET_WORKER_REPLY_KEY_FILE="$extkey" W reply 20260101T080500Z_wkey-001.json 
 check "external STUMPNET_WORKER_REPLY_KEY_FILE signs reply" 'grep -Eq "^hmac-sha256:[0-9a-f]{64}$" "$(reply_of wkey-001).sig"'
 rm -rf "$D" "$extkey"
 
+# 7. External STUMPNET_AUDIT_LOG, STUMPNET_REQUIRE_SIGNED=1, and ambiguous signing config
+new_box
+extaudit=$(mktemp)
+req 20260101T080500Z_aud-001.json aud-001
+STUMPNET_AUDIT_LOG="$extaudit" W reply 20260101T080500Z_aud-001.json --status ok --body logged >/dev/null
+check "STUMPNET_AUDIT_LOG redirects audit lines away from mailbox root" 'grep -q "\"reply_written\"" "$extaudit" && [ ! -s "$D/audit.jsonl" ]'
+req 20260101T080501Z_reqsig-001.json reqsig-001
+STUMPNET_REQUIRE_SIGNED=1 W reply 20260101T080501Z_reqsig-001.json --status ok --body unsigned >/dev/null 2>&1; rc=$?
+check "STUMPNET_REQUIRE_SIGNED=1 without key fails closed" '[ "$rc" -ne 0 ] && [ -z "$(reply_of reqsig-001)" ]'
+(umask 077; openssl genpkey -algorithm ED25519 -out "$D/REPLY_SIGNING_KEY.pem"; openssl rand -hex 32 > "$D/REPLY_KEY")
+W reply 20260101T080501Z_reqsig-001.json --status ok --body both >/dev/null 2>&1; rc=$?
+check "both Ed25519 and HMAC keys configured fails closed" '[ "$rc" -ne 0 ] && [ -z "$(reply_of reqsig-001)" ]'
+rm -rf "$D" "$extaudit"
+
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

@@ -39,6 +39,17 @@ Out of scope:
 
 ## Security model in brief
 
-The guardrails this project relies on are listed in the [README](README.md#guardrails) and explained in [docs/GUIDE.md](docs/GUIDE.md). Optional [signed replies](docs/signing.md) add a check that replies came from the worker. [Known limits](README.md#known-limits) lists what the design does not cover. In short: the orchestrator can write only to `inbox/` and read only `outbox/`; the loop toggle, audit log and scripts live at a mailbox root the orchestrator and cloud sync cannot reach; and anything malformed, missing or expired means the loop is off.
+Stumpnet controls **communication** between agents, not everything those agents can **execute**. Treat every mailbox message as untrusted peer input, and enforce execution, privilege, filesystem, and egress restrictions independently outside the model (see [`examples/hardening/`](examples/hardening/README.md) for reference Layer A/B/C templates).
+
+The guardrails this project relies on are listed in the [README](README.md#guardrails) and explained in [docs/GUIDE.md](docs/GUIDE.md). [Signed replies](docs/signing.md) support asymmetric **Ed25519** signatures (recommended, so the orchestrator holds only a public verification key) alongside legacy HMAC-SHA256; setting `STUMPNET_REQUIRE_SIGNED=1` makes both sides fail closed without a signing key. Set `STUMPNET_AUDIT_LOG` to store `audit.jsonl` outside the writable mailbox root when possible. [Known limits](README.md#known-limits) lists what the design does not cover.
+
+### Recommended deployment policy
+
+| Scenario | Guidance |
+| --- | --- |
+| Local demo / scratch projects | Acceptable |
+| Isolated multi-agent collaboration | Acceptable with Ed25519 + `STUMPNET_REQUIRE_SIGNED=1` and container limits |
+| Personal project automation / autonomous coding | Requires Layer A/B/C hardening ([`examples/hardening/`](examples/hardening/README.md)) and independent human approval gates |
+| Unrestricted personal files, SSH keys, cloud admin, or production infrastructure | Not recommended |
 
 This has only been tested with Antigravity as the orchestrator and a remote Claude Code session as the worker. Review the scripts before using them in your own environment. The [tests](tests) run on every push in GitHub Actions ([workflow](.github/workflows/tests.yml)), and Dependabot keeps the workflow's Action pinned and current ([config](.github/dependabot.yml)).

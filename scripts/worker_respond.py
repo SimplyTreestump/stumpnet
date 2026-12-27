@@ -21,14 +21,21 @@ only enforces the file contract, the daily cap and the loop rules.
 
 Settings (environment): MAILBOX_ROOT (default: this script's directory),
 DAILY_CAP (default 10), WORKER_AGENT (default "worker"),
-STUMPNET_WORKER_REPLY_KEY_FILE (optional path to signing key; defaults to
-<MAILBOX_ROOT>/REPLY_KEY when unset).
+STUMPNET_AUDIT_LOG (optional path to audit JSONL; defaults to
+<MAILBOX_ROOT>/audit.jsonl),
+STUMPNET_WORKER_SIGNING_KEY_FILE (optional path to Ed25519 private key PEM;
+defaults to <MAILBOX_ROOT>/REPLY_SIGNING_KEY.pem when unset),
+STUMPNET_WORKER_REPLY_KEY_FILE (optional path to legacy HMAC signing key;
+defaults to <MAILBOX_ROOT>/REPLY_KEY when unset),
+STUMPNET_REQUIRE_SIGNED (set to 1 to refuse replying without a signing key).
 
-Opt-in signed replies: if the signing key file exists (64 hex characters,
-mode 600), every reply gets a sidecar <reply>.sig holding
-"hmac-sha256:<hex>" over the reply file's exact bytes. See docs/signing.md.
+Opt-in signed replies: if an Ed25519 private key exists (mode 600), every
+reply gets a sidecar <reply>.sig holding "ed25519:<base64>". If a legacy
+HMAC key exists instead (64 hex characters, mode 600), the sidecar holds
+"hmac-sha256:<hex>". Configuring both is refused. See docs/signing.md.
 """
 import argparse
+import base64
 import datetime as dt
 import hashlib
 import hmac
@@ -36,12 +43,15 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.environ.get("MAILBOX_ROOT") or HERE
+AUDIT_LOG = os.environ.get("STUMPNET_AUDIT_LOG") or os.path.join(ROOT, "audit.jsonl")
 try:
     DAILY_CAP = int(os.environ.get("DAILY_CAP", "10"))
 except ValueError:
@@ -56,6 +66,7 @@ STATUSES = ("ok", "needs_human_approval", "refused", "stopped", "error")
 MAX_FILE = 16384
 MAX_BODY = 16384
 MAX_SUBJECT = 200
+MAX_ED25519_KEY = 4096
 
 
 def _load_loop_state():
@@ -82,7 +93,7 @@ def audit(event: str, **fields) -> None:
     """Append one JSON line to audit.jsonl (no secrets, no bodies)."""
     entry = {"ts": iso(now_utc()), "event": event}
     entry.update({k: v for k, v in fields.items() if v is not None})
-    fd = os.open(os.path.join(ROOT, "audit.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    fd = os.open(AUDIT_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     with os.fdopen(fd, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry, sort_keys=True) + "\n")
 
@@ -105,7 +116,7 @@ def _open_readonly_regular(path: str):
 
 
 def _iter_audit():
-    fh = _open_readonly_regular(os.path.join(ROOT, "audit.jsonl"))
+    fh = _open_readonly_regular(AUDIT_LOG)
     if fh is None:
         return
     with fh:
@@ -132,9 +143,18 @@ def _active_loop_progress(loop_id: str) -> tuple:
     """Return (last_replied_hop, reply_count) for the currently active LOOP_ON."""
     loop_on = os.path.join(ROOT, "LOOP_ON")
     try:
-        made = dt.datetime.fromtimestamp(int(os.path.getmtime(loop_on)), dt.timezone.utc)
+        fd = os.open(loop_on, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return (0, 0)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return (0, 0)
+        made = dt.datetime.fromtimestamp(int(st.st_mtime), dt.timezone.utc)
+    except OSError:
+        return (0, 0)
+    finally:
+        os.close(fd)
     last_hop = 0
     replied = 0
     for e in _iter_audit():
@@ -274,8 +294,23 @@ def assess(name: str, ls, log: bool) -> dict:
     return result
 
 
+def _require_signed() -> bool:
+    val = os.environ.get("STUMPNET_REQUIRE_SIGNED", "")
+    if val in ("", "0"):
+        return False
+    if val == "1":
+        return True
+    raise SystemExit("STUMPNET_REQUIRE_SIGNED must be 0 or 1; refusing to reply")
+
+
+def _write_private(path: str, content: bytes) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(content)
+
+
 def reply_key():
-    """Opt-in signing: return key bytes from STUMPNET_WORKER_REPLY_KEY_FILE or <MAILBOX_ROOT>/REPLY_KEY.
+    """Opt-in legacy HMAC signing: return key bytes from STUMPNET_WORKER_REPLY_KEY_FILE or <MAILBOX_ROOT>/REPLY_KEY.
 
     The file holds 64 hex characters (32 random bytes). If STUMPNET_WORKER_REPLY_KEY_FILE
     is explicitly set and missing, or if the key file exists but is a symlink, not a
@@ -306,6 +341,93 @@ def reply_key():
     return bytes.fromhex(text)
 
 
+def reply_signing_key():
+    """Opt-in Ed25519 signing: return PEM bytes from STUMPNET_WORKER_SIGNING_KEY_FILE or <MAILBOX_ROOT>/REPLY_SIGNING_KEY.pem."""
+    explicit = os.environ.get("STUMPNET_WORKER_SIGNING_KEY_FILE", "")
+    path = explicit or os.path.join(ROOT, "REPLY_SIGNING_KEY.pem")
+    if not os.path.lexists(path):
+        if explicit:
+            raise SystemExit("STUMPNET_WORKER_SIGNING_KEY_FILE is set but does not exist; refusing to reply")
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise SystemExit("REPLY_SIGNING_KEY.pem exists but cannot be opened safely (symlink?); refusing to reply")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit("REPLY_SIGNING_KEY.pem is not a regular file; refusing to reply")
+        if st.st_mode & 0o077:
+            raise SystemExit("REPLY_SIGNING_KEY.pem is readable by group or others; run chmod 600 REPLY_SIGNING_KEY.pem")
+        if st.st_size > MAX_ED25519_KEY:
+            raise SystemExit("REPLY_SIGNING_KEY.pem is too large; refusing to reply")
+        raw = os.read(fd, MAX_ED25519_KEY + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_ED25519_KEY:
+        raise SystemExit("REPLY_SIGNING_KEY.pem is too large; refusing to reply")
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise SystemExit("REPLY_SIGNING_KEY.pem is malformed; refusing to reply")
+    if "-----BEGIN PRIVATE KEY-----" not in text or "-----END PRIVATE KEY-----" not in text:
+        raise SystemExit("REPLY_SIGNING_KEY.pem must be a PKCS#8 Ed25519 private key PEM; refusing to reply")
+    if not shutil.which("openssl"):
+        raise SystemExit("openssl is required for Ed25519 signing; refusing to reply")
+    with tempfile.TemporaryDirectory() as td:
+        kp = os.path.join(td, "key.pem")
+        _write_private(kp, raw)
+        proc = subprocess.run(
+            ["openssl", "pkey", "-in", kp, "-text_pub", "-noout"],
+            capture_output=True,
+            timeout=10,
+        )
+    if proc.returncode != 0 or b"ED25519" not in proc.stdout.upper():
+        raise SystemExit("REPLY_SIGNING_KEY.pem is not a valid Ed25519 private key; refusing to reply")
+    return raw
+
+
+def reply_signer():
+    """Return ('ed25519', pem_bytes), ('hmac', key_bytes), or None."""
+    require_signed = _require_signed()
+    ed_explicit = os.environ.get("STUMPNET_WORKER_SIGNING_KEY_FILE", "")
+    ed_path = ed_explicit or os.path.join(ROOT, "REPLY_SIGNING_KEY.pem")
+    hmac_explicit = os.environ.get("STUMPNET_WORKER_REPLY_KEY_FILE", "")
+    hmac_path = hmac_explicit or os.path.join(ROOT, "REPLY_KEY")
+    has_ed = bool(ed_explicit or os.path.lexists(ed_path))
+    has_hmac = bool(hmac_explicit or os.path.lexists(hmac_path))
+    if has_ed and has_hmac:
+        raise SystemExit("Both Ed25519 and HMAC signing keys are configured; remove one to avoid ambiguity")
+    if has_ed:
+        return ("ed25519", reply_signing_key())
+    if has_hmac:
+        return ("hmac", reply_key())
+    if require_signed:
+        raise SystemExit("STUMPNET_REQUIRE_SIGNED=1 but no signing key is configured; refusing to reply")
+    return None
+
+
+def _sign_ed25519(key_pem: bytes, data: bytes) -> str:
+    with tempfile.TemporaryDirectory() as td:
+        kp = os.path.join(td, "key.pem")
+        mp = os.path.join(td, "msg.bin")
+        sp = os.path.join(td, "sig.bin")
+        _write_private(kp, key_pem)
+        _write_private(mp, data)
+        proc = subprocess.run(
+            ["openssl", "pkeyutl", "-sign", "-inkey", kp, "-rawin", "-in", mp, "-out", sp],
+            capture_output=True,
+            timeout=10,
+        )
+        if proc.returncode != 0:
+            raise SystemExit("Ed25519 signing failed; refusing to reply")
+        with open(sp, "rb") as fh:
+            sig = fh.read()
+    if len(sig) != 64:
+        raise SystemExit("Ed25519 signing produced unexpected signature length; refusing to reply")
+    return base64.b64encode(sig).decode("ascii")
+
+
 def _atomic_write(directory: str, final_name: str, data: bytes) -> None:
     fd, tmp = tempfile.mkstemp(prefix=".reply.", suffix=".tmp", dir=directory)
     try:
@@ -321,15 +443,24 @@ def _atomic_write(directory: str, final_name: str, data: bytes) -> None:
         raise
 
 
-def write_reply(name: str, reply: dict, key=None) -> str:
+def write_reply(name: str, reply: dict, key=None, signer=None) -> str:
     outbox = os.path.join(ROOT, "outbox")
     out_name = f"{now_utc().strftime('%Y%m%dT%H%M%SZ')}_{reply['req_id']}.reply.json"
     data = (json.dumps(reply, indent=2) + "\n").encode("utf-8")
-    if key is not None:
+    if signer is None and key is not None:
+        signer = ("hmac", key)
+    if signer is not None:
+        scheme, secret = signer
         # The stamp covers the exact reply bytes (which include req_id). It is
         # written first, so it is already there when the reply appears.
-        mac = hmac.new(key, data, hashlib.sha256).hexdigest()
-        _atomic_write(outbox, out_name + ".sig", f"hmac-sha256:{mac}\n".encode("ascii"))
+        if scheme == "ed25519":
+            sig_b64 = _sign_ed25519(secret, data)
+            _atomic_write(outbox, out_name + ".sig", f"ed25519:{sig_b64}\n".encode("ascii"))
+        elif scheme == "hmac":
+            mac = hmac.new(secret, data, hashlib.sha256).hexdigest()
+            _atomic_write(outbox, out_name + ".sig", f"hmac-sha256:{mac}\n".encode("ascii"))
+        else:
+            raise SystemExit(f"Unsupported signing scheme: {scheme}")
     _atomic_write(outbox, out_name, data)
     return out_name
 
@@ -354,7 +485,7 @@ def cmd_reply(args, ls) -> int:
     if len(body.encode("utf-8")) > MAX_BODY:
         print("error: reply body is over 16384 bytes", file=sys.stderr)
         return 2
-    key = reply_key()  # an unusable or explicitly missing key stops here, before anything is written
+    signer = reply_signer()  # an unusable, ambiguous, or required-but-missing key stops here before anything is written
     m = NAME_RE.match(args.file)
     if not m:
         print("error: not a request file name", file=sys.stderr)
@@ -384,7 +515,7 @@ def cmd_reply(args, ls) -> int:
         body = body or f"Request not processed: {result['reason']}."
     reply["body"] = body
 
-    out_name = write_reply(args.file, reply, key=key)
+    out_name = write_reply(args.file, reply, signer=signer)
     audit("reply_written", file=out_name, status=status, loop_id=reply.get("loop_id"),
           hop=reply.get("hop"), done=reply.get("done"), by=WORKER_AGENT,
           note=None if result["ok"] else result["reason"])

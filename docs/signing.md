@@ -1,53 +1,70 @@
-# Signed replies (opt-in)
+# Signed replies (Ed25519 recommended, HMAC-SHA256 legacy)
 
-Signed replies stop anyone who can write to `outbox/` from passing off a fake reply as the worker's. This matters most with cloud sync (Step 9 of the [guide](GUIDE.md)), where whoever controls the synced folder can write files there. Signing is off by default. A setup without key files works exactly as before.
+Signed replies stop anyone who can write to `outbox/` from passing off a fake reply as the worker's. This matters most with cloud sync (Step 9 of the [guide](GUIDE.md)), where whoever controls the synced folder can write files there.
 
-## How it works
+Two modes are supported (mutually exclusive — configuring both fails closed):
 
-- The worker and the orchestrator share one secret key: 32 random bytes written as 64 hex characters.
-- When `worker_respond.py` writes a reply and finds `<WORKER_MAILBOX_ROOT>/REPLY_KEY`, it also writes `<reply file>.sig` next to the reply. The stamp file is written first, so it is already there when the reply appears. It holds one line: `hmac-sha256:<hex>`, the HMAC-SHA256 of the reply file's exact bytes. The reply includes its `req_id`, so the stamp also covers which request it answers.
-- When `orch_hop_local.sh` or `orch_hop_gdrive.sh` finds the orchestrator's key file, it accepts a reply only if:
-  - the stamp file exists and matches the HMAC of the reply's bytes,
-  - the reply's `req_id` is the request it sent, and
+- **Ed25519 (recommended):** asymmetric signatures. The worker holds the private key (`REPLY_SIGNING_KEY.pem`, mode `600`); the orchestrator holds only the public key (`reply.pub.pem`, non-group/world-writable, typically mode `644`). Even a compromised orchestrator cannot forge a worker reply.
+- **HMAC-SHA256 (legacy):** symmetric shared secret (`REPLY_KEY` / `reply.key`, mode `600`). Kept for backward compatibility; prefer Ed25519 for new setups.
+
+Signing stays off by default for backward compatibility unless a key is present or `STUMPNET_REQUIRE_SIGNED=1` is set (which fails closed on both worker and orchestrator if no key is configured).
+
+## How verification works
+
+- When `worker_respond.py` writes a reply with signing enabled, it writes `<reply file>.sig` atomically **before** writing `<reply file>`. The stamp covers the reply file's exact bytes (including `req_id`, `loop_id`, and `hop`).
+  - Ed25519 format: `ed25519:<base64>` (64-byte raw signature encoded on one line).
+  - Legacy HMAC format: `hmac-sha256:<64 hex>`.
+- When `orch_hop_local.sh` or `orch_hop_gdrive.sh` verifies a reply, it accepts it only if:
+  - the `.sig` sidecar exists (regular file, not a symlink) and matches the configured scheme and key over the reply's exact bytes,
+  - the reply's `req_id` matches the request sent, and
   - its `loop_id` and `hop`, when present, match too.
-- A reply that fails any check is reported once as `IGNORED_UNVERIFIED_REPLY` and skipped, and the script keeps waiting. A fake reply cannot end the wait early or block the real one. If no valid reply arrives in time, the script ends with `TIMEOUT` (exit 8).
-- The agents never see or handle the key. Only the scripts read it.
+- A reply that fails any check is reported once as `IGNORED_UNVERIFIED_REPLY` and skipped while waiting continues. If no valid reply arrives in time, the hop exits `8` (`TIMEOUT`).
+- The agents never see or handle the private key; only the scripts read it.
 
-## Turning it on
+## Turning on Ed25519 (recommended)
 
-1. **Create the key** on the host. This uses `openssl`. `python3 -c "import secrets; print(secrets.token_hex(32))"` works too.
+1. **Generate an Ed25519 keypair** on a Linux-native path accessible to the worker (keep the private key out of `inbox/`, `outbox/`, and Windows bind mounts that ignore `chmod 600`):
 
    ```bash
-   (umask 077; openssl rand -hex 32 > "<HOST_MAILBOX_ROOT>/REPLY_KEY")
+   (umask 077; mkdir -p ~/.stumpnet && openssl genpkey -algorithm ED25519 -out ~/.stumpnet/reply_signing_key.pem)
+   openssl pkey -in ~/.stumpnet/reply_signing_key.pem -pubout -out /tmp/reply.pub.pem
+   chmod 644 /tmp/reply.pub.pem
    ```
-   **Windows Docker Desktop note:** Windows folders bind-mounted into a Linux worker container often report mode `0777`/`0755` and ignore `chmod 600`, which causes `worker_respond.py` to refuse `<WORKER_MAILBOX_ROOT>/REPLY_KEY`. On Windows hosts, store the worker's key on a Linux-native path inside the worker container (for example `(umask 077; mkdir -p ~/.stumpnet && openssl rand -hex 32 > ~/.stumpnet/reply.key)`) and set `STUMPNET_WORKER_REPLY_KEY_FILE="$HOME/.stumpnet/reply.key"` when calling `worker_respond.py`.
 
-2. **Keep it out of `inbox/` and `outbox/`.** By default `worker_respond.py` reads `<WORKER_MAILBOX_ROOT>/REPLY_KEY` (next to `LOOP_ON`, never mounted into the orchestrator container and never synced), or `STUMPNET_WORKER_REPLY_KEY_FILE` when set. Never put it in `inbox/` or `outbox/`. The worker refuses to reply at all if `STUMPNET_WORKER_REPLY_KEY_FILE` is explicitly set to a missing path, or if the key file is a symlink, is not a regular file, is readable by group or others, or does not hold exactly 64 hex characters. A broken key stops replies instead of quietly sending them unsigned.
+   On the worker side, either place the private key at `<WORKER_MAILBOX_ROOT>/REPLY_SIGNING_KEY.pem` (mode `600`) or set `STUMPNET_WORKER_SIGNING_KEY_FILE="$HOME/.stumpnet/reply_signing_key.pem"`.
 
-3. **Give the orchestrator a copy.** It goes in the orchestrator's own home volume, by default `/home/<ORCH_USER>/.stumpnet/reply.key`. Set `STUMPNET_REPLY_KEY_FILE` to use another path (when set explicitly, a missing file fails closed with `ABORT: REPLY_KEY_MISSING`). Pipe the key in, so the file is created by `<ORCH_USER>` with mode 600. A `chown` afterwards would not work, because the container runs with every capability dropped.
+2. **Copy only the public key** into the orchestrator container's home volume (default `~/.stumpnet/reply.pub.pem`, or set `STUMPNET_REPLY_PUBKEY_FILE`):
 
-   Linux or macOS host:
    ```bash
-   docker exec -i <ORCH_CONTAINER> sh -c 'umask 077; mkdir -p ~/.stumpnet && cat > ~/.stumpnet/reply.key' < "<HOST_MAILBOX_ROOT>/REPLY_KEY"
+   docker exec -i <ORCH_CONTAINER> sh -c 'umask 022; mkdir -p ~/.stumpnet && cat > ~/.stumpnet/reply.pub.pem' < /tmp/reply.pub.pem
+   rm -f /tmp/reply.pub.pem
    ```
-   Windows PowerShell host (adjust source path if stored in the worker container):
-   ```powershell
-   Get-Content "<HOST_MAILBOX_ROOT>\REPLY_KEY" | docker exec -i <ORCH_CONTAINER> sh -c 'umask 077; mkdir -p ~/.stumpnet && cat > ~/.stumpnet/reply.key'
-   ```
-   The hop script refuses to run if this file is a symlink, readable by group or others, or malformed.
 
-4. **Make sure the orchestrator image has `openssl`.** The hop scripts use it to check the stamp. If you built the image without it, add it the same way the guide adds `jq` (Step 10e): install it in a temporary root container and commit the image.
+   The hop scripts refuse to run if the public key is a symlink, not a regular file, writable by group or others, larger than 4096 bytes, malformed, or not an Ed25519 key.
 
-5. **Test it.** Run `bash demo/run_demo.sh --signed` from the repository, or send a one-shot test through the hop script and look for `signature verified` in its output.
+3. **Require signatures (fail-closed):** set `STUMPNET_REQUIRE_SIGNED=1` on both worker and orchestrator so neither side can silently downgrade to unsigned replies if a key file disappears (`ABORT: SIGNING_REQUIRED` on the hop scripts; non-zero exit on `worker_respond.py`).
 
-## Turning it off or rotating the key
+4. **Make sure `openssl` and `base64` are installed** in the orchestrator image (and `openssl` on the worker side).
 
-- **Off:** delete the key file on both sides. Deleting only the worker's key makes the orchestrator ignore every reply, because the stamps are missing. Deleting only the orchestrator's copy makes it accept unsigned replies again.
-- **Rotate:** write a new key on both sides between loops. Replies stamped with the old key are ignored after the switch.
+5. **Test it:** run `bash demo/run_demo.sh --ed25519` from the repository and confirm both hops print `signature verified`.
+
+## Legacy HMAC-SHA256
+
+1. Create a 32-byte hex secret on a private Linux path (`(umask 077; openssl rand -hex 32 > REPLY_KEY)`).
+2. On the worker, use `<WORKER_MAILBOX_ROOT>/REPLY_KEY` or `STUMPNET_WORKER_REPLY_KEY_FILE`. On Windows Docker bind mounts that ignore `chmod 600`, store the key on a Linux-native path inside the container and pass `STUMPNET_WORKER_REPLY_KEY_FILE`.
+3. Copy the same secret to `<ORCH_HOME>/.stumpnet/reply.key` (mode `600`) or pass `STUMPNET_REPLY_KEY_FILE`.
+4. Test with `bash demo/run_demo.sh --signed`.
+
+Do **not** configure both Ed25519 and HMAC keys at the same time: both `worker_respond.py` and the hop scripts refuse with an ambiguity error (`ABORT: AMBIGUOUS_SIGNING_CONFIG` on hop scripts).
+
+## Rotating or disabling
+
+- **Rotate Ed25519:** generate a new keypair between loops, install the new private key on the worker, and replace `reply.pub.pem` on the orchestrator. Replies signed with the old key are ignored after rotation.
+- **Disable:** remove the key files on both sides and unset `STUMPNET_REQUIRE_SIGNED`. Deleting only the worker's key causes the orchestrator to ignore every reply; deleting only the orchestrator's key while `STUMPNET_REQUIRE_SIGNED=1` causes immediate abort.
 
 ## Limits
 
-- Signing protects replies read through the hop scripts. An orchestrator agent that reads `outbox/` directly, without the scripts, does not check stamps.
+- Signing protects replies read through the hop scripts. An orchestrator agent that reads `outbox/` directly without the scripts does not verify signatures.
 - It does not protect `LOOP_STATUS.json`, which stays advisory. The worker enforces the root `LOOP_ON` either way.
-- The orchestrator passes the key to `openssl` as a command-line argument. Inside the locked-down container only the orchestrator's own user can see its processes, but keep that in mind if you reuse the script elsewhere.
-- Anyone who has the key can sign replies. Keep both copies out of anything synced, shared or committed.
+- With legacy HMAC, the orchestrator passes the hex key to `openssl` on the command line; Ed25519 avoids sharing a signing secret at all.
+- Never put private keys in `inbox/`, `outbox/`, synced folders, or version control.

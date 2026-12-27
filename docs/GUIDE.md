@@ -169,6 +169,8 @@ docker run -it --name <ORCH_CONTAINER> `
 
 **Linux / macOS (Bash):** Replace backticks `` ` `` with `\` and use forward slashes in `<HOST_MAILBOX_ROOT>`.
 
+> **Additional hardening (recommended beyond local demos):** Add explicit resource limits (`--pids-limit`, `--memory`, `--cpus`), consider `--read-only` with a `--tmpfs /tmp`, place the worker behind an egress allowlist proxy, and install an independent `PreToolUse` execution guard. Reference templates are in [`examples/hardening/`](../examples/hardening/README.md).
+
 **Verify inside `<ORCH_CONTAINER>`:**
 ```bash
 ls -ld /home/<ORCH_USER>   # Expected: owned by <ORCH_USER> <ORCH_USER>
@@ -490,17 +492,18 @@ Same arguments, settings and exit codes as Option A, with `INBOX_DRIVE_FOLDER_ID
 - [ ] Orchestrator has the exact `loop_id` and `max_hops`.
 - [ ] If [signed replies](signing.md) are on: `REPLY_KEY` at the mailbox root and the orchestrator's `~/.stumpnet/reply.key` hold the same key, both mode 600.
 
-### 10g. Optional Signed Replies
+### 10g. Signed Replies (Ed25519 Recommended)
 
-To stop anyone who can write to `outbox/` (for example through cloud sync) from faking a worker reply, turn on [signed replies](signing.md). A shared key at the mailbox root and in the orchestrator's home lets `worker_respond.py` stamp each reply and the hop scripts check it. It stays off unless the key files exist.
+To stop anyone who can write to `outbox/` (for example through cloud sync) from faking a worker reply, turn on [signed replies](signing.md). Asymmetric **Ed25519** signing is recommended: the worker keeps its private key (`REPLY_SIGNING_KEY.pem`, mode `600`, or `STUMPNET_WORKER_SIGNING_KEY_FILE`) and the orchestrator holds only the public key (`~/.stumpnet/reply.pub.pem`, non-group/world-writable, or `STUMPNET_REPLY_PUBKEY_FILE`). Legacy HMAC-SHA256 remains supported if only `REPLY_KEY`/`reply.key` is configured. Set `STUMPNET_REQUIRE_SIGNED=1` on both sides to fail closed without a signing key.
 
 ---
 
 ## Step 11: Limits, Cost, and Maintenance
 
-- **Daily cap:** Default **`<DAILY_CAP>` requests per UTC day** (resets at `00:00 UTC`), counting every loop hop. `worker_respond.py` enforces it from `audit.jsonl` (`DAILY_CAP`, default `10`). Raise temporarily only on direct human instruction to the worker.
+- **Daily cap:** Default **`<DAILY_CAP>` requests per UTC day** (resets at `00:00 UTC`), counting every loop hop. `worker_respond.py` enforces it from `audit.jsonl` (`DAILY_CAP`, default `10`). Set `STUMPNET_AUDIT_LOG` to place the audit log outside the writable mailbox root where possible. Raise the daily cap temporarily only on direct human instruction to the worker.
 - **Watcher lifetime:** Background shell watchers expire on session close or runner timeout (e.g., 2 hours); re-arm `worker_inbox_check.sh` when opening a new worker session or right before enabling a loop.
 - **Idle cost:** Both the worker's `15 s / 60 s` watcher and the orchestrator's `20 s / 300 s` hop wait run in plain shell loops with **zero LLM tokens while sleeping**. Arming the worker watcher only before active exchanges minimizes session wake-ups. The intervals are settable (`WATCH_ON_S`, `WATCH_OFF_S`, `HOP_POLL_S`, `HOP_TIMEOUT_S`; see the [README](../README.md#script-settings)).
+- **Independent execution controls:** Stumpnet governs mailbox messages, not what an agent can run. See [`examples/hardening/`](../examples/hardening/README.md) for reference Layer A/B/C templates (resource limits, root-owned `PreToolUse` guard, and Squid egress proxy).
 - **Updates:** fixes land on `main` (see [SECURITY.md](../SECURITY.md)). After pulling, copy the changed scripts to the mailbox root and the orchestrator's home again, then run `bash tests/run_all.sh`.
 
 ---

@@ -66,5 +66,20 @@ hop g-006 none
 check "malformed LOOP_STATUS.json fails closed (exit 4)" '[ "$RC" = 4 ] && [ "$OUT" = "ABORT: LOOP_NOT_ON" ]'
 rm -rf "$D"
 
+new_box
+(umask 077; openssl genpkey -algorithm ED25519 -out "$D/REPLY_SIGNING_KEY.pem")
+openssl pkey -in "$D/REPLY_SIGNING_KEY.pem" -pubout -out "$D/orchhome/.stumpnet/reply.pub.pem"
+chmod 644 "$D/orchhome/.stumpnet/reply.pub.pem"
+hop g-007
+check "ed25519 signed: stamp verified" '[ "$RC" = 0 ] && grep -q "signature verified" <<<"$OUT"'
+rm -rf "$D"
+
+new_box
+OUT=$(PATH="$HERE/fake_gdrive:$PATH" FAKE_GDRIVE_ROOT="$D" HOME="$D/orchhome" \
+      STUMPNET_REQUIRE_SIGNED=1 INBOX_DRIVE_FOLDER_ID=inbox OUTBOX_DRIVE_FOLDER_ID=outbox \
+      "$SCRIPTS/orch_hop_gdrive.sh" loop-001 1 false g-008 s ping 2>&1); RC=$?
+check "STUMPNET_REQUIRE_SIGNED=1 without key fails closed (exit 1)" '[ "$RC" = 1 ] && [ "$OUT" = "ABORT: SIGNING_REQUIRED" ]'
+rm -rf "$D"
+
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

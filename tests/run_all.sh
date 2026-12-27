@@ -5,7 +5,7 @@
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 failed=0
-for t in test_loop_state.sh test_worker_respond.sh test_e2e_local.sh test_signing.sh test_gdrive_hop.sh; do
+for t in test_loop_state.sh test_worker_respond.sh test_e2e_local.sh test_signing.sh test_gdrive_hop.sh test_hardening_guard.sh; do
   echo "=== $t"
   if bash "$HERE/$t"; then :; else failed=$((failed + 1)); fi
 done

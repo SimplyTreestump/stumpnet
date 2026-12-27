@@ -15,13 +15,33 @@ import tempfile
 MAILBOX_ROOT = os.environ.get("MAILBOX_ROOT") or os.path.dirname(os.path.abspath(__file__))
 
 
+MAX_LOOP_ON = 65536
+
+
 def evaluate_state(root: str = MAILBOX_ROOT) -> dict:
     path = os.path.join(root, "LOOP_ON")
-    if not os.path.isfile(path) or os.path.islink(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
         return {"on": False, "reason": "missing"}
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)  # Rejects UTF-8 BOM and invalid JSON
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {"on": False, "reason": "missing"}
+        if st.st_size > MAX_LOOP_ON:
+            return {"on": False, "reason": "malformed"}
+        raw = os.read(fd, MAX_LOOP_ON + 1)
+        made = dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc)
+    except OSError:
+        return {"on": False, "reason": "missing"}
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_LOOP_ON:
+        return {"on": False, "reason": "malformed"}
+    try:
+        data = json.loads(raw.decode("utf-8"))  # Rejects UTF-8 BOM, bad UTF-8 and invalid JSON
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
         if data.get("enabled") is not True:
             return {"on": False, "reason": "disabled"}
         lid = data["loop_id"]
@@ -37,7 +57,6 @@ def evaluate_state(root: str = MAILBOX_ROOT) -> dict:
         if exp.tzinfo is None:
             raise ValueError("naive expires_at")
         now = dt.datetime.now(dt.timezone.utc)
-        made = dt.datetime.fromtimestamp(os.path.getmtime(path), dt.timezone.utc)
         if exp > made + dt.timedelta(minutes=60):
             return {"on": False, "reason": "ttl_over_60min"}
         if now >= exp:

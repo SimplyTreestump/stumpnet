@@ -66,5 +66,24 @@ else
   fail=$((fail+1)); echo "FAIL planted FIFO"
 fi
 rm -rf "$d"
+# A FIFO planted at LOOP_ON must not hang the validator and must fail closed.
+d=$(mktemp -d); mkdir -p "$d/inbox" "$d/outbox"; mkfifo "$d/LOOP_ON"
+out=$(timeout 10 env MAILBOX_ROOT="$d" python3 -I "$S" 2>&1)
+if [[ "$out" == "OFF missing"* ]]; then
+  pass=$((pass+1)); echo "PASS FIFO at LOOP_ON              -> $out"
+else
+  fail=$((fail+1)); echo "FAIL FIFO at LOOP_ON ($out)"
+fi
+rm -rf "$d"
+# An oversize LOOP_ON (> 65536 bytes) must fail closed as malformed.
+d=$(mktemp -d); mkdir -p "$d/inbox" "$d/outbox"
+head -c 65537 /dev/zero | tr '\0' 'a' > "$d/LOOP_ON"
+out=$(MAILBOX_ROOT="$d" python3 -I "$S" 2>&1)
+if [[ "$out" == "OFF malformed"* ]]; then
+  pass=$((pass+1)); echo "PASS oversize LOOP_ON             -> $out"
+else
+  fail=$((fail+1)); echo "FAIL oversize LOOP_ON ($out)"
+fi
+rm -rf "$d"
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

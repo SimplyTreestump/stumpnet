@@ -21,19 +21,54 @@ if [ "$#" -ne 6 ]; then
   exit 1
 fi
 
-# Opt-in signed replies (docs/signing.md): on only if this key file exists
-# (or if STUMPNET_REPLY_KEY_FILE is explicitly set, which fails closed if missing).
+# Signed replies (docs/signing.md): supports Ed25519 (recommended) or legacy HMAC-SHA256.
+# Setting STUMPNET_REQUIRE_SIGNED=1 refuses to run without a verified signing key.
+REQUIRE_SIGNED="${STUMPNET_REQUIRE_SIGNED:-0}"
+[[ "$REQUIRE_SIGNED" =~ ^[01]$ ]] || { echo "ABORT: INVALID_STUMPNET_REQUIRE_SIGNED"; exit 1; }
+
+PUBKEY_FILE="${STUMPNET_REPLY_PUBKEY_FILE:-${HOME:-/nonexistent}/.stumpnet/reply.pub.pem}"
 KEY_FILE="${STUMPNET_REPLY_KEY_FILE:-${HOME:-/nonexistent}/.stumpnet/reply.key}"
-KEY_HEX=""
-if [ -n "${STUMPNET_REPLY_KEY_FILE:-}" ] && [ ! -e "$KEY_FILE" ] && [ ! -L "$KEY_FILE" ]; then
-  echo "ABORT: REPLY_KEY_MISSING"; exit 1
+HAS_ED25519=0
+HAS_HMAC=0
+if [ -n "${STUMPNET_REPLY_PUBKEY_FILE:-}" ] || [ -e "$PUBKEY_FILE" ] || [ -L "$PUBKEY_FILE" ]; then
+  HAS_ED25519=1
 fi
-if [ -e "$KEY_FILE" ] || [ -L "$KEY_FILE" ]; then
+if [ -n "${STUMPNET_REPLY_KEY_FILE:-}" ] || [ -e "$KEY_FILE" ] || [ -L "$KEY_FILE" ]; then
+  HAS_HMAC=1
+fi
+if [ "$HAS_ED25519" = 1 ] && [ "$HAS_HMAC" = 1 ]; then
+  echo "ABORT: AMBIGUOUS_SIGNING_CONFIG"; exit 1
+fi
+
+SIGN_MODE=""
+KEY_HEX=""
+if [ "$HAS_ED25519" = 1 ]; then
+  if [ -n "${STUMPNET_REPLY_PUBKEY_FILE:-}" ] && [ ! -e "$PUBKEY_FILE" ] && [ ! -L "$PUBKEY_FILE" ]; then
+    echo "ABORT: REPLY_PUBKEY_MISSING"; exit 1
+  fi
+  { [ -f "$PUBKEY_FILE" ] && [ ! -L "$PUBKEY_FILE" ]; } || { echo "ABORT: REPLY_PUBKEY_NOT_A_REGULAR_FILE"; exit 1; }
+  PUB_MODE=$(stat -c %a "$PUBKEY_FILE")
+  [ $((8#$PUB_MODE & 8#022)) -eq 0 ] || { echo "ABORT: REPLY_PUBKEY_PERMISSIONS (run chmod 644)"; exit 1; }
+  [ "$(stat -c %s "$PUBKEY_FILE")" -le 4096 ] || { echo "ABORT: REPLY_PUBKEY_MALFORMED"; exit 1; }
+  command -v openssl >/dev/null || { echo "ABORT: OPENSSL_MISSING"; exit 1; }
+  command -v base64 >/dev/null || { echo "ABORT: BASE64_MISSING"; exit 1; }
+  grep -q '^-----BEGIN PUBLIC KEY-----$' "$PUBKEY_FILE" && grep -q '^-----END PUBLIC KEY-----$' "$PUBKEY_FILE" \
+    || { echo "ABORT: REPLY_PUBKEY_MALFORMED"; exit 1; }
+  openssl pkey -pubin -in "$PUBKEY_FILE" -text -noout 2>/dev/null | grep -qi 'ED25519' \
+    || { echo "ABORT: REPLY_PUBKEY_MALFORMED"; exit 1; }
+  SIGN_MODE="ed25519"
+elif [ "$HAS_HMAC" = 1 ]; then
+  if [ -n "${STUMPNET_REPLY_KEY_FILE:-}" ] && [ ! -e "$KEY_FILE" ] && [ ! -L "$KEY_FILE" ]; then
+    echo "ABORT: REPLY_KEY_MISSING"; exit 1
+  fi
   { [ -f "$KEY_FILE" ] && [ ! -L "$KEY_FILE" ]; } || { echo "ABORT: REPLY_KEY_NOT_A_REGULAR_FILE"; exit 1; }
   [[ "$(stat -c %a "$KEY_FILE")" =~ 00$ ]] || { echo "ABORT: REPLY_KEY_PERMISSIONS (run chmod 600)"; exit 1; }
   KEY_HEX=$(head -c 256 "$KEY_FILE" | tr -d ' \r\n')
   [[ "$KEY_HEX" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "ABORT: REPLY_KEY_MALFORMED"; exit 1; }
   command -v openssl >/dev/null || { echo "ABORT: OPENSSL_MISSING"; exit 1; }
+  SIGN_MODE="hmac"
+elif [ "$REQUIRE_SIGNED" = "1" ]; then
+  echo "ABORT: SIGNING_REQUIRED"; exit 1
 fi
 
 
@@ -135,22 +170,34 @@ while [ "$ELAPSED" -lt "$HOP_TIMEOUT_S" ]; do
     REPLY_NAME=$(echo "$CAND" | jq -r '.name // empty')
     [ -n "$REPLY_ID" ] && [ -n "$REPLY_NAME" ] || continue
 
-    if [ -n "$KEY_HEX" ]; then
-      # Signed mode: accept only if .sig matches the HMAC of the exact reply bytes
-      # and the reply names this request. Anything else is reported once and skipped.
+    if [ -n "$SIGN_MODE" ]; then
+      # Signed mode: accept only if .sig matches the configured signature scheme
+      # (Ed25519 or legacy HMAC-SHA256) over the exact reply bytes and the reply
+      # names this request. Anything else is reported once and skipped.
       SIG_ID=$(echo "$CUR_OUTBOX" | jq -r --arg n "${REPLY_NAME}.sig" '[(. // [])[] | select(.name == $n)][0].id // empty')
       if [ -z "$SIG_ID" ]; then
         note_ignored "$REPLY_NAME"; continue
       fi
-      rm -f "$TMP_DIR/reply.json" "$TMP_DIR/reply.sig"
+      rm -f "$TMP_DIR/reply.json" "$TMP_DIR/reply.sig" "$TMP_DIR/reply.sig.bin"
       if ! gdrive readonly download "$REPLY_ID" --out "$TMP_DIR/reply.json" >/dev/null 2>&1 \
          || ! gdrive readonly download "$SIG_ID" --out "$TMP_DIR/reply.sig" >/dev/null 2>&1 \
          || [ "$(stat -c %s "$TMP_DIR/reply.json")" -gt 65536 ]; then
         note_ignored "$REPLY_NAME"; continue
       fi
       GOT=$(head -c 200 "$TMP_DIR/reply.sig" | tr -d '\r\n')
-      WANT=$(openssl dgst -sha256 -mac HMAC -macopt "hexkey:$KEY_HEX" -r "$TMP_DIR/reply.json" | cut -d' ' -f1)
-      if [ "$GOT" != "hmac-sha256:$WANT" ] \
+      SIG_OK=0
+      if [ "$SIGN_MODE" = "ed25519" ]; then
+        if [[ "$GOT" =~ ^ed25519:([A-Za-z0-9+/=]{80,100})$ ]] \
+           && printf '%s' "${BASH_REMATCH[1]}" | base64 -d > "$TMP_DIR/reply.sig.bin" 2>/dev/null \
+           && [ "$(stat -c %s "$TMP_DIR/reply.sig.bin")" -eq 64 ] \
+           && openssl pkeyutl -verify -pubin -inkey "$PUBKEY_FILE" -rawin -in "$TMP_DIR/reply.json" -sigfile "$TMP_DIR/reply.sig.bin" >/dev/null 2>&1; then
+          SIG_OK=1
+        fi
+      elif [ "$SIGN_MODE" = "hmac" ]; then
+        WANT=$(openssl dgst -sha256 -mac HMAC -macopt "hexkey:$KEY_HEX" -r "$TMP_DIR/reply.json" | cut -d' ' -f1)
+        [ "$GOT" = "hmac-sha256:$WANT" ] && SIG_OK=1
+      fi
+      if [ "$SIG_OK" != 1 ] \
          || ! jq -e --arg r "$REQ_ID" --arg l "$LOOP_ID" --argjson h "$HOP" \
             '.req_id == $r and ((has("loop_id") | not) or .loop_id == $l) and ((has("hop") | not) or .hop == $h)' \
             "$TMP_DIR/reply.json" >/dev/null 2>&1; then
